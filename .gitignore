@@ -1,0 +1,28 @@
+# Dependencies & build output (keep package-lock.json tracked for `npm ci`)
+node_modules/
+dist/
+coverage/
+.vitest/
+*.tsbuildinfo
+npm-debug.log*
+
+# Cloudflare Wrangler local D1 SQLite state & local secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# Environment & wallet/registry private keys (NEVER COMMIT)
+.keys/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+registry-key*
+wallet-keys*
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+.idea/
+*.swp

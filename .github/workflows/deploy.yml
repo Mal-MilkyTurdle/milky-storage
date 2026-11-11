@@ -1,0 +1,165 @@
+name: Test, Migrate D1 & Deploy MilkyStorage
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Typecheck, Scrubber Tests & Local D1 Migration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript strict typecheck (Worker + Node scripts/tests)
+        run: npm run typecheck
+
+      - name: Run adversarial scrubber, codec & auth tests
+        run: npx vitest run
+
+      - name: Dry-run D1 SQLite migrations locally
+        run: npx wrangler d1 migrations apply milky-storage-db --local
+
+      - name: Validate server.json schema constraints
+        run: |
+          node -e '
+            const fs = require("fs");
+            const s = JSON.parse(fs.readFileSync("server.json", "utf8"));
+            if (!s.description || s.description.length > 100) {
+              throw new Error(`server.json description exceeds 100 chars (${s.description?.length})`);
+            }
+            if (!s.websiteUrl || !s.websiteUrl.startsWith("https://milkycache.dev")) {
+              throw new Error("server.json websiteUrl must target https://milkycache.dev");
+            }
+            if (!Array.isArray(s.remotes) || s.remotes[0]?.type !== "streamable-http" || s.remotes[0]?.url !== "https://milkycache.dev/mcp") {
+              throw new Error("server.json remotes[0] must use streamable-http at https://milkycache.dev/mcp");
+            }
+          '
+
+  deploy:
+    name: Apply Remote D1 Migrations & Deploy Worker
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Apply D1 migrations to production database
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 migrations apply milky-storage-db --remote
+
+      - name: Deploy Cloudflare Worker + Cron Triggers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
+
+      - name: Smoke-check live /, /health, /drop/mcp, /.well-known/mpp & /llms.txt
+        env:
+          WORKER_URL: ${{ vars.PUBLIC_WORKER_URL || 'https://milkycache.dev' }}
+        run: |
+          curl -fsS "$WORKER_URL/" >/dev/null
+          curl -fsS "$WORKER_URL/health" | grep -q '"ok":1'
+          curl -fsS -X OPTIONS -i "$WORKER_URL/drop/mcp" | head -n 1 | grep -q '204'
+          curl -fsS "$WORKER_URL/.well-known/mpp" | grep -q '"protocol": "mpp"'
+          curl -fsS "$WORKER_URL/llms.txt" | head -n 5
+
+      - name: Check MCP Registry seed availability (on version tags)
+        id: check_seed
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MCP_REGISTRY_SEED: ${{ secrets.MCP_REGISTRY_SEED }}
+        run: |
+          if [ -n "${MCP_REGISTRY_SEED:-}" ]; then
+            echo "has_seed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_seed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish new version to Official MCP Registry (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.check_seed.outputs.has_seed == 'true'
+        env:
+          MCP_REGISTRY_SEED: ${{ secrets.MCP_REGISTRY_SEED }}
+          DOMAIN: ${{ vars.MCP_DOMAIN || vars.MCP_REGISTRY_DOMAIN || 'milkycache.dev' }}
+        run: |
+          MCP_PUBLISHER_VERSION="v1.8.9"
+          MCP_PUBLISHER_SHA256="4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8"
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" -o mcp-publisher.tar.gz
+          echo "${MCP_PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf mcp-publisher.tar.gz mcp-publisher
+          rm -f mcp-publisher.tar.gz
+          chmod +x ./mcp-publisher
+          node --input-type=module <<'EOF'
+          import crypto from "node:crypto";
+          import fs from "node:fs";
+          import os from "node:os";
+          import path from "node:path";
+
+          const seedHex = (process.env.MCP_REGISTRY_SEED || "").trim().replace(/^0x/i, "");
+          if (!/^[0-9a-fA-F]{64}$/.test(seedHex)) {
+            throw new Error("MCP_REGISTRY_SEED must be a 64-char hex Ed25519 seed");
+          }
+          const domain = (process.env.DOMAIN || "").trim();
+          const registry = "https://registry.modelcontextprotocol.io";
+          const timestamp = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+          const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+          const privKey = crypto.createPrivateKey({
+            key: Buffer.concat([pkcs8Prefix, Buffer.from(seedHex, "hex")]),
+            format: "der",
+            type: "pkcs8",
+          });
+          const signedTimestamp = crypto
+            .sign(null, Buffer.from(timestamp, "utf8"), privKey)
+            .toString("hex");
+
+          const resp = await fetch(`${registry}/v0/auth/http`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              domain,
+              timestamp,
+              signed_timestamp: signedTimestamp,
+            }),
+          });
+          if (!resp.ok) {
+            throw new Error(`MCP Registry HTTP auth failed (${resp.status}): ${await resp.text()}`);
+          }
+          const body = await resp.json();
+          const token = body.registry_token || body.token;
+          if (!token) throw new Error("Missing registry_token in auth response");
+
+          const tokenDir = path.join(os.homedir(), ".config", "mcp-publisher");
+          fs.mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+          fs.writeFileSync(
+            path.join(tokenDir, "token.json"),
+            JSON.stringify({ token, method: "http", registry }),
+            { mode: 0o600 }
+          );
+          EOF
+          MCP_REGISTRY_SEED="" ./mcp-publisher publish
+          rm -rf "$HOME/.config/mcp-publisher"

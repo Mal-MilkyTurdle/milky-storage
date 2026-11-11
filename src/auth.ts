@@ -1,0 +1,479 @@
+// src/auth.ts
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { verifyAsync as ed25519VerifyAsync } from "@noble/ed25519";
+import {
+  HTTPFacilitatorClient,
+  x402ResourceServer,
+  type FacilitatorConfig,
+} from "@x402/core/server";
+import { registerExactEvmScheme } from "@x402/evm/exact/server";
+import { verifyTypedData, type Hex } from "viem";
+import type { z, ZodRawShape } from "zod";
+
+type SettleResponse = Awaited<ReturnType<x402ResourceServer["settlePayment"]>>;
+
+export const LORE_EIP712_DOMAIN = {
+  name: "MilkyStorage",
+  version: "1",
+} as const;
+
+export const APPRAISE_EIP712_TYPES = {
+  AppraiseBallot: [
+    { name: "ballotNonce", type: "string" },
+    { name: "worked", type: "bool" },
+    { name: "flag", type: "string" },
+  ],
+} as const;
+
+export const REDEEM_EIP712_TYPES = {
+  RedeemCredits: [
+    { name: "loreId", type: "string" },
+    { name: "wallet", type: "string" },
+    { name: "redeemNonce", type: "uint256" },
+  ],
+} as const;
+
+export const CLAIM_EIP712_TYPES = {
+  ClaimRoyalties: [
+    { name: "wallet", type: "string" },
+    { name: "nonce", type: "uint256" },
+  ],
+} as const;
+
+const EVM_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+const LEGACY_NETWORK_MAP: Record<string, `${string}:${string}`> = {
+  "base-sepolia": "eip155:84532",
+  base: "eip155:8453",
+  ethereum: "eip155:1",
+  sepolia: "eip155:11155111",
+};
+
+export function isEvmAddress(wallet: string): wallet is Hex {
+  return EVM_ADDR_RE.test(wallet.trim());
+}
+
+export function normalizeWallet(wallet: string): string {
+  const trimmed = wallet.trim();
+  return isEvmAddress(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function decodeBase58(input: string): Uint8Array {
+  const bytes = [0];
+  for (const char of input) {
+    const value = BASE58_ALPHABET.indexOf(char);
+    if (value < 0) throw new Error("Invalid Base58 character");
+    let carry = value;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j] * 58;
+      bytes[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  for (let i = 0; i < input.length && input[i] === "1"; i++) {
+    bytes.push(0);
+  }
+  return new Uint8Array(bytes.reverse());
+}
+
+function decodeSignatureBytes(sig: string): Uint8Array {
+  const clean = sig.trim();
+  if (/^(0x)?[0-9a-fA-F]{128}$/.test(clean)) {
+    const hex = clean.startsWith("0x") ? clean.slice(2) : clean;
+    const out = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  return decodeBase58(clean);
+}
+
+/**
+ * Verifies gasless appraisal signature for both EVM (EIP-712) and Solana (Ed25519).
+ * Solana canonical UTF-8 payload: "MilkyStorage:v1:AppraiseBallot:{ballotNonce}:{worked}:{flag}"
+ */
+export async function verifyAppraiseSignature(params: {
+  wallet: string;
+  ballotNonce: string;
+  worked: boolean;
+  flag: string;
+  signature: string;
+}): Promise<boolean> {
+  try {
+    if (isEvmAddress(params.wallet)) {
+      return await verifyTypedData({
+        address: params.wallet,
+        domain: LORE_EIP712_DOMAIN,
+        types: APPRAISE_EIP712_TYPES,
+        primaryType: "AppraiseBallot",
+        message: {
+          ballotNonce: params.ballotNonce,
+          worked: params.worked,
+          flag: params.flag,
+        },
+        signature: params.signature as Hex,
+      });
+    }
+
+    const pubKey = decodeBase58(params.wallet);
+    const sigBytes = decodeSignatureBytes(params.signature);
+    if (pubKey.byteLength !== 32 || sigBytes.byteLength !== 64) return false;
+
+    const canonical = `MilkyStorage:v1:AppraiseBallot:${params.ballotNonce}:${params.worked}:${params.flag}`;
+    return await ed25519VerifyAsync(sigBytes, new TextEncoder().encode(canonical), pubKey);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies gasless Aldi-cart credit redemption signature (5,000 uUSDC burn).
+ * Solana canonical UTF-8 payload: "MilkyStorage:v1:RedeemCredits:{loreId}:{wallet}:{redeemNonce}"
+ */
+export async function verifyRedeemSignature(params: {
+  wallet: string;
+  loreId: string;
+  redeemNonce: number;
+  signature: string;
+}): Promise<boolean> {
+  try {
+    if (isEvmAddress(params.wallet)) {
+      return await verifyTypedData({
+        address: params.wallet,
+        domain: LORE_EIP712_DOMAIN,
+        types: REDEEM_EIP712_TYPES,
+        primaryType: "RedeemCredits",
+        message: {
+          loreId: params.loreId,
+          wallet: params.wallet.toLowerCase(),
+          redeemNonce: BigInt(params.redeemNonce),
+        },
+        signature: params.signature as Hex,
+      });
+    }
+
+    const pubKey = decodeBase58(params.wallet);
+    const sigBytes = decodeSignatureBytes(params.signature);
+    if (pubKey.byteLength !== 32 || sigBytes.byteLength !== 64) return false;
+
+    const canonical = `MilkyStorage:v1:RedeemCredits:${params.loreId}:${params.wallet}:${params.redeemNonce}`;
+    return await ed25519VerifyAsync(sigBytes, new TextEncoder().encode(canonical), pubKey);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies wallet ownership before triggering an immediate on-chain royalty sweep (`claim_royalties`).
+ * Solana canonical UTF-8 payload: "MilkyStorage:v1:ClaimRoyalties:{wallet}:{nonce}"
+ */
+export async function verifyClaimSignature(params: {
+  wallet: string;
+  nonce: number;
+  signature: string;
+}): Promise<boolean> {
+  try {
+    if (isEvmAddress(params.wallet)) {
+      return await verifyTypedData({
+        address: params.wallet,
+        domain: LORE_EIP712_DOMAIN,
+        types: CLAIM_EIP712_TYPES,
+        primaryType: "ClaimRoyalties",
+        message: {
+          wallet: params.wallet.toLowerCase(),
+          nonce: BigInt(params.nonce),
+        },
+        signature: params.signature as Hex,
+      });
+    }
+
+    const pubKey = decodeBase58(params.wallet);
+    const sigBytes = decodeSignatureBytes(params.signature);
+    if (pubKey.byteLength !== 32 || sigBytes.byteLength !== 64) return false;
+
+    const canonical = `MilkyStorage:v1:ClaimRoyalties:${params.wallet}:${params.nonce}`;
+    return await ed25519VerifyAsync(sigBytes, new TextEncoder().encode(canonical), pubKey);
+  } catch {
+    return false;
+  }
+}
+
+function readHeader(headers: unknown, name: string): string | undefined {
+  if (!headers) return undefined;
+  if (typeof (headers as Headers).get === "function") {
+    return (headers as Headers).get(name) ?? undefined;
+  }
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (key.toLowerCase() !== wanted) continue;
+    const first = Array.isArray(value) ? value[0] : value;
+    if (typeof first === "string") return first;
+  }
+  return undefined;
+}
+
+function readPaymentToken(extra: unknown): string | undefined {
+  const ctx = (extra ?? {}) as Record<string, any>;
+  const meta = ctx.mcpReq?._meta ?? ctx._meta;
+  const headers = ctx.http?.req?.headers ?? ctx.requestInfo?.headers;
+  const metaTok = meta?.["x402/payment"];
+  return (
+    (typeof metaTok === "string" ? metaTok : undefined) ??
+    readHeader(headers, "PAYMENT-SIGNATURE") ??
+    readHeader(headers, "X-PAYMENT")
+  );
+}
+
+export async function extractPaymentIdentityFromToken(rawToken: string): Promise<{
+  payerWallet: string;
+  paymentRef: string;
+}> {
+  const tokenHash = await sha256Hex(rawToken);
+  try {
+    const normalizedB64 = rawToken.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = JSON.parse(atob(normalizedB64));
+    const auth = decoded?.payload?.authorization ?? decoded?.authorization;
+    const payer: string | undefined = auth?.from ?? decoded?.payload?.payer ?? decoded?.payer;
+    const nonce: string | undefined = auth?.nonce ?? decoded?.payload?.signature;
+
+    if (payer && typeof payer === "string") {
+      const payerWallet = normalizeWallet(payer);
+      const cleanNonce =
+        typeof nonce === "string" && nonce.length >= 16 ? nonce.toLowerCase() : tokenHash;
+      return {
+        payerWallet,
+        paymentRef: `${payerWallet}:${cleanNonce}`,
+      };
+    }
+  } catch {
+    // Fall through to error below
+  }
+
+  throw new Error("Unable to extract payer wallet from x402 authorization payload");
+}
+
+/**
+ * Extracts the verified payer wallet and wallet-scoped idempotency reference from an MCP `extra` envelope.
+ */
+export async function extractVerifiedX402Payment(extra: unknown): Promise<{
+  payerWallet: string;
+  paymentRef: string;
+}> {
+  const rawToken = readPaymentToken(extra);
+  if (!rawToken) {
+    throw new Error("Missing verified x402 payment envelope in paidTool context");
+  }
+  return extractPaymentIdentityFromToken(rawToken);
+}
+
+export interface McpToolReply {
+  isError?: boolean;
+  _meta?: Record<string, unknown>;
+  content: Array<{ type: "text"; text: string }>;
+}
+
+export interface SettledPaymentContext {
+  payerWallet: string;
+  paymentRef: string;
+}
+
+export type TwoPhaseToolOutcome =
+  | { kind: "immediate"; result: McpToolReply }
+  | { kind: "settle"; commit: (settlement: SettleResponse) => Promise<McpToolReply> };
+
+/**
+ * Wraps `McpServer` with a two-phase x402 payment lifecycle (`verifyPayment` -> `prepare` -> `settlePayment` -> `commit`):
+ * 1. Validates inputs & preconditions BEFORE calling `settlePayment` so buyers are never charged on `NOT_FOUND` or `SCRUB_REJECTED`.
+ * 2. Calls `settlePayment` on the facilitator BEFORE committing any D1 ledger, ballot stub, lore entry, or Durable Object state,
+ *    preventing unsettled payments from inflating `settlement_ledger` solvency or minting free rebate stubs.
+ */
+export function attachSettledX402(
+  mcp: McpServer,
+  cfg: {
+    network: "base" | "base-sepolia" | `${string}:${string}`;
+    recipient: Hex;
+    facilitator?: FacilitatorConfig;
+  }
+) {
+  const network = (LEGACY_NETWORK_MAP[cfg.network] ?? cfg.network) as `${string}:${string}`;
+  const resourceServer = new x402ResourceServer(
+    new HTTPFacilitatorClient(cfg.facilitator ?? { url: "https://x402.org/facilitator" })
+  );
+  registerExactEvmScheme(resourceServer as any);
+
+  let initPromise: Promise<void> | null = null;
+  const ensureInitialized = () => {
+    if (!initPromise) {
+      initPromise = resourceServer.initialize().catch((err) => {
+        initPromise = null;
+        throw err;
+      });
+    }
+    return initPromise;
+  };
+
+  function paidTool<TShape extends ZodRawShape>(
+    name: string,
+    description: string,
+    priceUSD: number,
+    paramsSchema: TShape,
+    annotations: Record<string, unknown>,
+    prepare: (
+      args: z.infer<z.ZodObject<TShape>>,
+      payment: SettledPaymentContext,
+      extra: unknown
+    ) => Promise<TwoPhaseToolOutcome>
+  ) {
+    return mcp.registerTool(
+      name,
+      {
+        description,
+        inputSchema: paramsSchema,
+        annotations,
+        _meta: {
+          "agents-x402/paymentRequired": true,
+          "agents-x402/priceUSD": priceUSD,
+        },
+      },
+      (async (args: any, extra: unknown) => {
+        await ensureInitialized();
+
+        const resourceConfig = {
+          scheme: "exact",
+          payTo: cfg.recipient,
+          price: priceUSD,
+          network,
+          maxTimeoutSeconds: 300,
+        };
+
+        let requirements;
+        try {
+          requirements = await resourceServer.buildPaymentRequirements(resourceConfig);
+        } catch {
+          const payload = { x402Version: 2, error: "PRICE_COMPUTE_FAILED" };
+          return {
+            isError: true,
+            _meta: { "x402/error": payload },
+            content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+          };
+        }
+
+        const resourceInfo = {
+          url: `x402://${name}`,
+          description,
+          mimeType: "application/json",
+        };
+
+        const paymentRequired = (
+          reason = "PAYMENT_REQUIRED",
+          extraFields: Record<string, unknown> = {}
+        ): McpToolReply => {
+          const payload = {
+            x402Version: 2,
+            error: reason,
+            resource: resourceInfo,
+            accepts: requirements,
+            ...extraFields,
+          };
+          return {
+            isError: true,
+            _meta: { "x402/error": payload },
+            content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+          };
+        };
+
+        const token = readPaymentToken(extra);
+        if (!token || typeof token !== "string") {
+          return paymentRequired();
+        }
+
+        let paymentPayload: any;
+        try {
+          const normalizedB64 = token.replace(/-/g, "+").replace(/_/g, "/");
+          paymentPayload = JSON.parse(atob(normalizedB64));
+        } catch {
+          return paymentRequired("INVALID_PAYMENT");
+        }
+
+        const matchingReq = resourceServer.findMatchingRequirements(requirements, paymentPayload);
+        if (!matchingReq) {
+          return paymentRequired("INVALID_PAYMENT");
+        }
+
+        let verifiedPayer: string | undefined;
+        try {
+          const vr = await resourceServer.verifyPayment(paymentPayload, matchingReq);
+          if (!vr.isValid) {
+            return paymentRequired(vr.invalidReason ?? "INVALID_PAYMENT", {
+              ...(vr.payer ? { payer: vr.payer } : {}),
+            });
+          }
+          verifiedPayer = vr.payer;
+        } catch {
+          return paymentRequired("INVALID_PAYMENT");
+        }
+
+        let paymentCtx: SettledPaymentContext;
+        try {
+          paymentCtx = await extractPaymentIdentityFromToken(token);
+          if (verifiedPayer && normalizeWallet(verifiedPayer) !== paymentCtx.payerWallet) {
+            return paymentRequired("INVALID_PAYMENT");
+          }
+        } catch {
+          return paymentRequired("INVALID_PAYMENT");
+        }
+
+        // Phase 1: Pre-settlement validation & replay target check (no state writes yet!)
+        let outcome: TwoPhaseToolOutcome;
+        try {
+          outcome = await prepare(args, paymentCtx, extra);
+        } catch (err) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: `Tool validation failed: ${String(err)}` }],
+          };
+        }
+
+        if (outcome.kind === "immediate") {
+          return outcome.result;
+        }
+
+        // Phase 2: Settle on-chain BEFORE writing any D1 ledger, ballot stub, lore, or DO state!
+        let settlement: SettleResponse;
+        try {
+          settlement = await resourceServer.settlePayment(paymentPayload, matchingReq);
+          if (!settlement.success) {
+            return paymentRequired(settlement.errorReason ?? "SETTLEMENT_FAILED");
+          }
+        } catch {
+          return paymentRequired("SETTLEMENT_FAILED");
+        }
+
+        // Phase 3: Payment is irrevocably settled -> commit state & attach receipt
+        const committed = await outcome.commit(settlement);
+        committed._meta ??= {};
+        committed._meta["x402/payment-response"] = {
+          success: true,
+          transaction: settlement.transaction,
+          network: settlement.network,
+          payer: settlement.payer,
+        };
+        return committed;
+      }) as any
+    );
+  }
+
+  return {
+    tool: mcp.tool.bind(mcp),
+    paidTool,
+  };
+}

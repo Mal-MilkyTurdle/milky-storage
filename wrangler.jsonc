@@ -1,0 +1,60 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "milky-storage",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "VAULT_ADDRESS": "0x54990501ac52a35aCD598107C2b052A21d5e35B3",
+    "NETWORK": "base",
+    "MCP_SERVER_NAME": "dev.milkycache/milky-storage",
+    "MCP_REGISTRY_PUBKEY": "6E/ksVnAJ3SX0dSzsqeXaljEP+6AioJ7ocU66xvTTbI=",
+    "SOLANA_VAULT_ADDRESS": "2x2WWv3imhDs6uCYfD2jeqZAPXCDkyybrU2V3gEsF7VW"
+  },
+  "routes": [
+    {
+      "pattern": "milkycache.dev",
+      "custom_domain": true
+    },
+    {
+      "pattern": "www.milkycache.dev",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "milky-storage-db",
+      "database_id": "0e90973e-ba7a-48e2-9b9b-33d795163744",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SCRATCH_POD",
+        "class_name": "ScratchPod"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1-aisle2",
+      "new_sqlite_classes": [
+        "ScratchPod"
+      ]
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "*/5 * * * *",
+      "0 */6 * * *",
+      "0 4 * * *"
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.milkycache/milky-storage",
+  "title": "MilkyStorage — Autonomous SDK & API Bugfix Registry",
+  "description": "Accountless SDK/API bugfix patches in TOON format via x402 USDC & MPP with 20% appraisal rebates.",
+  "version": "1.1.0",
+  "websiteUrl": "https://milkycache.dev/llms.txt",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://milkycache.dev/mcp"
+    }
+  ]
+}

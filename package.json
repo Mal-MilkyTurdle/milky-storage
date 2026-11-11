@@ -1,0 +1,49 @@
+{
+  "name": "milky-storage",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply milky-storage-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply milky-storage-db --remote",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "e2e": "tsx scripts/e2e-buyer.ts",
+    "e2e:full": "tsx scripts/e2e-buyer.ts --full-cycle"
+  },
+  "dependencies": {
+    "@cfworker/json-schema": "^4.1.1",
+    "@coinbase/x402": "^2.1.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@noble/ed25519": "^3.2.0",
+    "@solana-program/token": "^0.18.0",
+    "@solana/kit": "^8.6.0",
+    "@x402/core": "^2.30.0",
+    "@x402/evm": "^2.30.0",
+    "agents": "^0.33.0",
+    "mppx": "^0.18.0",
+    "parse-diff": "^0.12.0",
+    "stripe": "^23.1.0",
+    "viem": "^2.57.17",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261110.1",
+    "@types/node": "^22.15.0",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.0",
+    "wrangler": "^4.160.0"
+  },
+  "overrides": {
+    "@x402/core": "^2.30.0",
+    "@x402/evm": "^2.30.0",
+    "viem": "^2.57.17"
+  }
+}
