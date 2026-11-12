@@ -24,6 +24,7 @@ interface GraphQLPullRequestNode {
   bodyText: string;
   url: string;
   mergedAt: string;
+  updatedAt: string;
   additions: number;
   deletions: number;
   changedFiles: number;
@@ -76,6 +77,7 @@ const PR_NODE_FIELDS = `
     bodyText
     url
     mergedAt
+    updatedAt
     additions
     deletions
     changedFiles
@@ -90,6 +92,45 @@ const PR_NODE_FIELDS = `
   }
 `;
 
+/** Repos scanned per cron tick (one batched GraphQL request). */
+export const HARVEST_REPOS_PER_TICK = 4;
+/** Merged PRs fetched per repo per tick, oldest-updated first. */
+export const HARVEST_PAGE_SIZE = 25;
+/**
+ * PR diffs fetched + classified per tick. Worst case is 1 GraphQL + 10 diffs + 30 LLM
+ * attempts = 41 external subrequests, under the 50-subrequest Workers Free ceiling.
+ */
+export const HARVEST_MAX_DIFFS_PER_TICK = 10;
+/** PRs merged before this date are never harvested, however recently they were touched. */
+const HARVEST_MERGED_FLOOR = "2026-10-01";
+
+/** GitHub search timestamps: second precision, no fractional part. */
+function toIsoSeconds(d: Date): string {
+  return `${d.toISOString().slice(0, 19)}Z`;
+}
+
+/**
+ * Next `last_harvested_at` for a repo whose page was fully processed this tick.
+ * `last_harvested_at` is a cursor over PR `updatedAt` (ascending): a full page means more
+ * backlog remains, so step to the newest `updatedAt` seen; a short page means the repo is
+ * drained, so jump to just before now.
+ */
+export function nextHarvestCursor(
+  prevCursor: string,
+  pageUpdatedAts: string[],
+  now: Date
+): string {
+  if (pageUpdatedAts.length < HARVEST_PAGE_SIZE) {
+    const drained = toIsoSeconds(new Date(now.getTime() - 30 * 60 * 1000));
+    return drained > prevCursor ? drained : prevCursor;
+  }
+  const newestMs = Math.max(...pageUpdatedAts.map((t) => Date.parse(t)));
+  const prevMs = Date.parse(prevCursor);
+  // A full page that did not move the cursor (many PRs sharing one timestamp) would
+  // otherwise be re-fetched forever; step past it.
+  return toIsoSeconds(new Date(newestMs > prevMs ? newestMs : prevMs + 1000));
+}
+
 export function buildBatchedRepoSearchGql(repos: WatchedRepoRow[]): {
   query: string;
   variables: Record<string, string>;
@@ -98,7 +139,7 @@ export function buildBatchedRepoSearchGql(repos: WatchedRepoRow[]): {
   const selections = repos
     .map(
       (_, i) => `
-    r${i}: search(query: $q${i}, type: ISSUE, first: 15) {
+    r${i}: search(query: $q${i}, type: ISSUE, first: ${HARVEST_PAGE_SIZE}) {
       nodes { ${PR_NODE_FIELDS} }
     }`
     )
@@ -107,7 +148,7 @@ export function buildBatchedRepoSearchGql(repos: WatchedRepoRow[]): {
   const variables: Record<string, string> = {};
   repos.forEach((r, i) => {
     variables[`q${i}`] =
-      `repo:${r.repo} is:pr is:merged merged:>=${r.last_harvested_at} -label:dependencies sort:updated-desc`;
+      `repo:${r.repo} is:pr is:merged merged:>=${HARVEST_MERGED_FLOOR} updated:>=${r.last_harvested_at} -label:dependencies sort:updated-asc`;
   });
 
   return {
@@ -193,7 +234,7 @@ export async function runBugfixHarvester(env: HarvesterEnv): Promise<{
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const nowIso = new Date().toISOString();
+  const now = new Date();
 
   await env.DB.prepare(
     `INSERT OR IGNORE INTO wallet_accounts (wallet, first_seen_at, last_active_at)
@@ -206,8 +247,8 @@ export async function runBugfixHarvester(env: HarvesterEnv): Promise<{
     `SELECT repo, default_pkg, ecosystem, last_harvested_at
      FROM watched_repos
      WHERE enabled = 1
-     ORDER BY last_harvested_at ASC
-     LIMIT 4`
+     ORDER BY last_harvested_at ASC, RANDOM()
+     LIMIT ${HARVEST_REPOS_PER_TICK}`
   ).all<WatchedRepoRow>();
 
   if (!repos || repos.length === 0) {
@@ -245,7 +286,7 @@ export async function runBugfixHarvester(env: HarvesterEnv): Promise<{
     return rawNodes.filter((n): n is GraphQLPullRequestNode => Boolean(n && "id" in n && n.id));
   });
 
-  // Interleave candidates round-robin across the 4 repos so no single busy repo monopolizes the diff cap
+  // Interleave candidates round-robin across the repos so no single busy repo monopolizes the diff cap
   const candidates: GraphQLPullRequestNode[] = [];
   const maxBucketLen = perRepoBuckets.reduce((m, b) => Math.max(m, b.length), 0);
   for (let depth = 0; depth < maxBucketLen; depth++) {
@@ -265,7 +306,7 @@ export async function runBugfixHarvester(env: HarvesterEnv): Promise<{
     const pr = candidates[i];
     const repoKey = pr.repository.nameWithOwner.toLowerCase();
 
-    if (processedWithDiff >= 6) {
+    if (processedWithDiff >= HARVEST_MAX_DIFFS_PER_TICK) {
       for (let rem = i; rem < candidates.length; rem++) {
         incompleteRepos.add(candidates[rem].repository.nameWithOwner.toLowerCase());
       }
@@ -313,7 +354,13 @@ export async function runBugfixHarvester(env: HarvesterEnv): Promise<{
     );
 
     if (!diffRes.ok) {
-      incompleteRepos.add(repoKey);
+      if (diffRes.status === 404 || diffRes.status === 406 || diffRes.status === 422) {
+        // Permanent for this PR (gone, or diff too large to render): record it so it
+        // cannot pin the repo's cursor forever.
+        await recordDecision(env.DB, pr, `SKIPPED_DIFF_HTTP_${diffRes.status}`, null, nowSec);
+      } else {
+        incompleteRepos.add(repoKey);
+      }
       skipped++;
       continue;
     }
@@ -422,18 +469,21 @@ export async function runBugfixHarvester(env: HarvesterEnv): Promise<{
     ingested++;
   }
 
-  const safeCursorIso = new Date(Date.now() - 30 * 60 * 1000).toISOString();
-  const completedRepos = repos.filter((r) => !incompleteRepos.has(r.repo.toLowerCase()));
-  if (completedRepos.length > 0) {
-    await env.DB.batch(
-      completedRepos.map((r) =>
-        env.DB.prepare(`UPDATE watched_repos SET last_harvested_at = ?1 WHERE repo = ?2`).bind(
-          nowIso > r.last_harvested_at ? safeCursorIso : r.last_harvested_at,
-          r.repo
-        )
+  const cursorUpdates: D1PreparedStatement[] = [];
+  repos.forEach((r, idx) => {
+    if (incompleteRepos.has(r.repo.toLowerCase())) return;
+    cursorUpdates.push(
+      env.DB.prepare(`UPDATE watched_repos SET last_harvested_at = ?1 WHERE repo = ?2`).bind(
+        nextHarvestCursor(
+          r.last_harvested_at,
+          perRepoBuckets[idx].map((pr) => pr.updatedAt),
+          now
+        ),
+        r.repo
       )
     );
-  }
+  });
+  if (cursorUpdates.length > 0) await env.DB.batch(cursorUpdates);
 
   return { scanned: candidates.length, ingested, skipped };
 }

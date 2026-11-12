@@ -1717,6 +1717,17 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // One canonical host: www serves identical pages, which search engines treat as
+    // duplicate content. 308 for non-GET so a redirected POST keeps its method and body.
+    if (url.hostname.startsWith("www.")) {
+      url.hostname = url.hostname.slice(4);
+      return Response.redirect(
+        url.toString(),
+        request.method === "GET" || request.method === "HEAD" ? 301 : 308
+      );
+    }
+
     const origin = `${url.protocol}//${url.host}`;
 
     if (url.pathname === "/health") {
@@ -1786,7 +1797,7 @@ export default {
       case "*/5 * * * *":
         ctx.waitUntil(runBounceAndWilsonScorer(env));
         break;
-      case "0 */6 * * *":
+      case "0 * * * *":
         ctx.waitUntil(runBugfixHarvester(env));
         break;
       case "0 4 * * *":
