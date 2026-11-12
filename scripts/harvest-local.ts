@@ -138,6 +138,7 @@ function sqlStr(v: string): string {
 // GitHub, with a hard reserve so the token stays usable for everything else
 // ---------------------------------------------------------------------------
 
+/** Thrown to end a harvest cleanly: rate-limit reserve reached, or GitHub unreachable. */
 class GitHubBudgetExhausted extends Error {}
 
 class GitHub {
@@ -149,6 +150,25 @@ class GitHub {
     private token: string,
     private reserve: number
   ) {}
+
+  /**
+   * fetch() that rides out network failures (connect timeouts, resets): waits 30s, 60s,
+   * 120s, then 5 minutes at a time, for roughly 40 minutes in total, before giving up.
+   */
+  private async fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
+      } catch (err) {
+        if (attempt >= 10) {
+          throw new GitHubBudgetExhausted(`GitHub unreachable after ${attempt} attempts: ${String(err).slice(0, 120)}`);
+        }
+        const waitSec = Math.min(300, 30 * 2 ** (attempt - 1));
+        console.warn(`[github] network error (attempt ${attempt}/10), retrying in ${waitSec}s: ${String(err).slice(0, 100)}`);
+        await new Promise((r) => setTimeout(r, waitSec * 1000));
+      }
+    }
+  }
 
   private assertBudget(): void {
     if (this.restRemaining <= this.reserve || this.gqlRemaining <= this.reserve) {
@@ -164,7 +184,7 @@ class GitHub {
   ): Promise<{ nodes: GraphQLPullRequestNode[]; endCursor: string | null; hasNextPage: boolean }> {
     this.assertBudget();
     this.requests++;
-    const res = await fetch("https://api.github.com/graphql", {
+    const res = await this.fetchWithRetry("https://api.github.com/graphql", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.token}`,
@@ -206,7 +226,7 @@ class GitHub {
   async fetchDiff(repo: string, number: number): Promise<string | number> {
     this.assertBudget();
     this.requests++;
-    const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
+    const res = await this.fetchWithRetry(`https://api.github.com/repos/${repo}/pulls/${number}`, {
       headers: {
         Authorization: `Bearer ${this.token}`,
         Accept: "application/vnd.github.v3.diff",
