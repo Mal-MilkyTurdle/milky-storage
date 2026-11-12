@@ -2,7 +2,9 @@
 import { describe, expect, it } from "vitest";
 import {
   buildBatchedRepoSearchGql,
+  buildLoreRecord,
   HARVEST_PAGE_SIZE,
+  isErrorTokenGrounded,
   nextHarvestCursor,
 } from "../src/harvester";
 import worker from "../src/index";
@@ -44,6 +46,52 @@ describe("harvester: ascending updatedAt cursor drains the backlog instead of sk
     expect(nextHarvestCursor("2026-11-11T11:45:00Z", [], NOW)).toBe("2026-11-11T11:45:00Z");
     const stuck = Array.from({ length: HARVEST_PAGE_SIZE }, () => "2026-10-02T00:00:00Z");
     expect(nextHarvestCursor("2026-10-02T00:00:00Z", stuck, NOW)).toBe("2026-10-02T00:00:01Z");
+  });
+});
+
+describe("harvester: only sells error tokens a caller could search for, and always the real diff", () => {
+  const evidence = [
+    "[wrangler] Keep colons in `wrangler tail --header` filter values",
+    "Throws ERR_STREAM_PREMATURE_CLOSE or a 429 when the body is read twice.",
+    "@src/tail/filters.ts\n-const [k, q] = header.split(':', 2);",
+  ].join("\n");
+
+  it("accepts tokens that appear verbatim in the PR text or diff, case-insensitively", () => {
+    expect(isErrorTokenGrounded("ERR_STREAM_PREMATURE_CLOSE", evidence)).toBe(true);
+    expect(isErrorTokenGrounded("err_stream_premature_close | 429", evidence)).toBe(true);
+    expect(isErrorTokenGrounded("wrangler tail --header", evidence)).toBe(true);
+  });
+
+  it("rejects invented codes, category names, and empty tokens", () => {
+    expect(isErrorTokenGrounded("ERR_BODY_CONSUMED", evidence)).toBe(false);
+    expect(isErrorTokenGrounded("UNDOCUMENTED_PARAM", evidence)).toBe(false);
+    expect(isErrorTokenGrounded("ERR_STREAM_PREMATURE_CLOSE|ERR_INVENTED", evidence)).toBe(false);
+    expect(isErrorTokenGrounded("  ", evidence)).toBe(false);
+  });
+
+  it("stores the scrubbed diff even when the classifier proposes an override", () => {
+    const rec = buildLoreRecord(
+      {
+        should_ingest: true,
+        domain_or_pkg: "wrangler",
+        semver_range: "",
+        http_status: null,
+        error_token: " wrangler tail --header ",
+        root_cause: "UNDOCUMENTED_PARAM",
+        failing_params: [{ key: "header", value: "Origin:https://a.example:8443" }],
+        remediation_kind: "param_override",
+        override_entries: [{ key: "header", value: "made up by the model" }],
+      },
+      { cleanPatch: "@src/tail/filters.ts\n-old\n+new", targetFileGlob: "src/tail/filters.ts" },
+      "https://github.com/cloudflare/workers-sdk/pull/15959",
+      "wrangler"
+    );
+    expect(rec.blob.k).toBe(0);
+    expect(rec.blob.d).toContain("+new");
+    expect(rec.blob.m).toBeUndefined();
+    expect(rec.blob.f).toEqual({ header: "Origin:https://a.example:8443" });
+    expect(rec.errorToken).toBe("wrangler tail --header");
+    expect(rec.semverRange).toBe("*");
   });
 });
 

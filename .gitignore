@@ -21,6 +21,9 @@ npm-debug.log*
 registry-key*
 wallet-keys*
 
+# Local harvester staging (candidates, reviews, generated SQL)
+.harvest/
+
 # OS & editor metadata
 .DS_Store
 Thumbs.db

@@ -15,7 +15,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e": "tsx scripts/e2e-buyer.ts",
-    "e2e:full": "tsx scripts/e2e-buyer.ts --full-cycle"
+    "e2e:full": "tsx scripts/e2e-buyer.ts --full-cycle",
+    "harvest:local": "tsx scripts/harvest-local.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.1",
