@@ -1,0 +1,21 @@
+# Copy to .dev.vars for local `npm run dev` (NEVER commit .dev.vars)
+# Required (>= 32 random chars, e.g. `openssl rand -hex 32`) for ScratchPod capability HMACs
+POD_HMAC_SECRET=
+CDP_API_KEY_ID=
+CDP_API_KEY_SECRET=
+DISPENSER_PK=
+SOLANA_DISPENSER_KEY=
+SOLANA_VAULT_ADDRESS=
+SOLANA_RPC_URL=
+BASE_RPC_URL=
+GITHUB_TOKEN=
+GEMINI_API_KEY=
+MPP_SECRET_KEY=
+STRIPE_SECRET_KEY=
+STRIPE_PROFILE_ID=
+MPP_TEMPO_RECIPIENT=
+MPP_SESSION_OPERATOR_KEY=
+
+# Optional local buyer / skill signing keys (shell env only; never commit real keys)
+# X402_PRIVATE_KEY=0x...
+# SOLANA_PRIVATE_KEY=

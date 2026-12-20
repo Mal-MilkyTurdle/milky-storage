@@ -126,11 +126,11 @@ describe("Audit #8, #9, #13: MPP idempotency fail-closed & unified version metad
     ).toThrow("ERR_MISSING_MPP_CHALLENGE_ID");
   });
 
-  it("keeps package.json and server.json aligned at 1.1.0", () => {
+  it("keeps package.json and server.json aligned at 1.2.0", () => {
     const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")) as { version: string };
     const srv = JSON.parse(fs.readFileSync("server.json", "utf8")) as { version: string };
-    expect(pkg.version).toBe("1.1.0");
-    expect(srv.version).toBe("1.1.0");
+    expect(pkg.version).toBe("1.2.0");
+    expect(srv.version).toBe("1.2.0");
   });
 });
 
@@ -344,6 +344,9 @@ describe("Real workerd integration: paid flows, concurrency races, replay guards
         VAULT_ADDRESS: { type: "plain_text", value: TEST_VAULT },
         NETWORK: { type: "plain_text", value: "base" },
         FACILITATOR_URL: { type: "plain_text", value: `http://127.0.0.1:${facPort}` },
+        MPP_SECRET_KEY: { type: "plain_text", value: "test-mpp-secret-key-at-least-32-chars!!" },
+        MPP_TEMPO_RECIPIENT: { type: "plain_text", value: TEST_VAULT },
+        MPP_SESSION_OPERATOR_KEY: { type: "plain_text", value: generatePrivateKey() },
       },
     });
   }, 45_000);
@@ -455,10 +458,10 @@ describe("Real workerd integration: paid flows, concurrency races, replay guards
       fs.rmSync(noSecretDir, { recursive: true, force: true });
     }
 
-    // Healthy worker reports v1.1.0, 404s on removed /api/* stub endpoints, and omits /api/* from /.well-known/mpp
+    // Healthy worker reports v1.2.0, 404s on removed /api/* stub endpoints, and omits /api/* from /.well-known/mpp
     const health = await worker.fetch("http://milkycache.dev/health");
     expect(health.status).toBe(200);
-    expect(((await health.json()) as any).v).toBe("1.1.0");
+    expect(((await health.json()) as any).v).toBe("1.2.0");
 
     const deadApi = await worker.fetch("http://milkycache.dev/api/unlock", { method: "POST" });
     expect(deadApi.status).toBe(404);
@@ -466,7 +469,7 @@ describe("Real workerd integration: paid flows, concurrency races, replay guards
     const manifestRes = await worker.fetch("http://milkycache.dev/.well-known/mpp");
     expect(manifestRes.status).toBe(200);
     const manifest = (await manifestRes.json()) as any;
-    expect(manifest.version).toBe("1.1.0");
+    expect(manifest.version).toBe("1.2.0");
     expect(JSON.stringify(manifest.paths ?? {})).not.toContain("/api/");
   }, 30_000);
 
@@ -1102,4 +1105,187 @@ describe("Real workerd integration: paid flows, concurrency races, replay guards
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("v1.2.0: exposes standalone Tempo MPP tools, dual-rail HTTP 402 Bazaar REST endpoints, and 2/day house-only try_lore", async () => {
+    // 1. Live tools/list includes Tempo MPP tools WITHOUT Stripe keys + try_lore
+    const listRes = await worker.fetch("http://milkycache.dev/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(listRes.status).toBe(200);
+    const listedTools = (((await listRes.json()) as any).result?.tools ?? []).map((t: any) => t.name);
+    expect(listedTools).toContain("try_lore");
+    expect(listedTools).toContain("unlock_lore_session");
+    expect(listedTools).toContain("query_pod_session");
+    expect(listedTools).toContain("topup_credits_mpp");
+
+    // 2. Seed one house-seeded entry (author = TEST_VAULT, stake_locked_uusdc = 0) and one external entry
+    const houseAuthor = TEST_VAULT;
+    const extAuthor = privateKeyToAccount(generatePrivateKey()).address;
+    const buyer = privateKeyToAccount(generatePrivateKey()).address;
+
+    const houseInscribeArgs = {
+      pkg: "hono",
+      ver: ">=4.0.0",
+      st: 400,
+      err: "ERR_HOUSE_TRIAL_TEST",
+      cause: "UNDOC_PARAM",
+      payout_wallet: houseAuthor,
+      fix: { k: "patch", diff: SAMPLE_U1_DIFF },
+      fmt: "json",
+    };
+    const houseInsTok = await buildX402Token("inscribe_lore", houseInscribeArgs, houseAuthor, nextNonce());
+    const houseIns = await callMcpTool("inscribe_lore", houseInscribeArgs, houseInsTok);
+    expect(houseIns.isError).toBe(false);
+    const houseLoreId = houseIns.json.id as string;
+
+    // Reset house row stake_locked_uusdc = 0 to match harvester house-seeded rows
+    const wranglerCli = path.resolve("node_modules/wrangler/bin/wrangler.js");
+    execFileSync(
+      process.execPath,
+      [
+        wranglerCli,
+        "d1",
+        "execute",
+        "milky-storage-db",
+        "--local",
+        "--persist-to",
+        tmpDir,
+        "--command",
+        `UPDATE lore_entries SET stake_locked_uusdc = 0, crown_tier = 1 WHERE lore_id = '${houseLoreId}'`,
+      ],
+      { stdio: "ignore" }
+    );
+
+    const extInscribeArgs = {
+      pkg: "hono",
+      ver: ">=4.0.0",
+      st: 400,
+      err: "ERR_EXTERNAL_PAID_ONLY",
+      cause: "UNDOC_PARAM",
+      fix: { k: "patch", diff: SAMPLE_U1_DIFF },
+      fmt: "json",
+    };
+    const extInsTok = await buildX402Token("inscribe_lore", extInscribeArgs, extAuthor, nextNonce());
+    const extIns = await callMcpTool("inscribe_lore", extInscribeArgs, extInsTok);
+    expect(extIns.isError).toBe(false);
+    const extLoreId = extIns.json.id as string;
+
+    // 3. Free GET /v1/lore/scout returns file + delta preview metadata
+    const scoutHttp = await worker.fetch(
+      "http://milkycache.dev/v1/lore/scout?pkg=hono&err=ERR_HOUSE_TRIAL_TEST&fmt=json"
+    );
+    expect(scoutHttp.status).toBe(200);
+    const scoutJson = (await scoutHttp.json()) as any;
+    expect(scoutJson.hits[0].id).toBe(houseLoreId);
+    expect(scoutJson.hits[0].file).toBe("src/client.ts");
+    expect(scoutJson.hits[0].delta).toBe("+1/-1");
+    expect(scoutJson.free_trial_daily).toBe(2);
+
+    // 4. Free taste test POST /v1/lore/try: blocks external entry (403), allows 2 house unlocks, blocks 3rd (429)
+    const extTry = await worker.fetch("http://milkycache.dev/v1/lore/try", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+      body: JSON.stringify({ id: extLoreId, fmt: "json" }),
+    });
+    expect(extTry.status).toBe(403);
+    expect(((await extTry.json()) as any).err).toBe("ERR_TRIAL_HOUSE_ONLY");
+
+    const try1 = await worker.fetch("http://milkycache.dev/v1/lore/try", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+      body: JSON.stringify({ id: houseLoreId, fmt: "json" }),
+    });
+    expect(try1.status).toBe(200);
+    const try1Json = (await try1.json()) as any;
+    expect(try1Json.trial).toBe(1);
+    expect(try1Json.trial_left).toBe(1);
+    expect(try1Json.stub).toBeUndefined();
+    expect(try1Json.remediation.diff).toContain("apiVersion");
+
+    const try2 = await worker.fetch("http://milkycache.dev/v1/lore/try", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+      body: JSON.stringify({ id: houseLoreId, fmt: "json" }),
+    });
+    expect(try2.status).toBe(200);
+    expect(((await try2.json()) as any).trial_left).toBe(0);
+
+    const try3 = await worker.fetch("http://milkycache.dev/v1/lore/try", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+      body: JSON.stringify({ id: houseLoreId, fmt: "json" }),
+    });
+    expect(try3.status).toBe(429);
+    expect(((await try3.json()) as any).err).toBe("ERR_TRIAL_LIMIT_REACHED");
+
+    // 5. Dual-rail HTTP 402 challenge on POST /v1/lore/unlock & POST /v1/pod/open includes Bazaar extension + MPP WWW-Authenticate
+    const unpaidRest = await worker.fetch("http://milkycache.dev/v1/lore/unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: houseLoreId, fmt: "json" }),
+    });
+    expect(unpaidRest.status).toBe(402);
+    const payReqHdr = unpaidRest.headers.get("PAYMENT-REQUIRED");
+    const wwwAuthHdr = unpaidRest.headers.get("WWW-Authenticate");
+    expect(payReqHdr).toBeTruthy();
+    expect(wwwAuthHdr).toContain("Payment");
+    const unpaidBody = (await unpaidRest.json()) as any;
+    expect(unpaidBody.extensions?.bazaar?.info?.input?.method).toBe("POST");
+    expect(unpaidBody.extensions?.bazaar?.info?.input?.bodyType).toBe("json");
+    expect(unpaidBody.resource?.url).toBe("http://milkycache.dev/v1/lore/unlock");
+
+    // Paid HTTP x402 unlock settles and returns PAYMENT-RESPONSE receipt header
+    const req0 = unpaidBody.accepts[0];
+    const restPayToken = btoa(
+      JSON.stringify({
+        x402Version: 2,
+        resource: unpaidBody.resource,
+        extensions: unpaidBody.extensions,
+        accepted: req0,
+        payload: {
+          signature: "0x" + "22".repeat(65),
+          authorization: {
+            from: buyer,
+            to: req0.payTo,
+            value: req0.amount,
+            validAfter: "0",
+            validBefore: String(Math.floor(Date.now() / 1000) + 300),
+            nonce: nextNonce(),
+          },
+        },
+      })
+    );
+    const paidRest = await worker.fetch("http://milkycache.dev/v1/lore/unlock", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "PAYMENT-SIGNATURE": restPayToken,
+      },
+      body: JSON.stringify({ id: houseLoreId, fmt: "json" }),
+    });
+    expect(paidRest.status).toBe(200);
+    expect(paidRest.headers.get("PAYMENT-RESPONSE")).toBeTruthy();
+    const paidRestJson = (await paidRest.json()) as any;
+    expect(paidRestJson.id).toBe(houseLoreId);
+    expect(paidRestJson.stub?.id).toBeTruthy();
+
+    // POST /v1/pod/open unpaid 402 check
+    const unpaidPod = await worker.fetch("http://milkycache.dev/v1/pod/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ table: "events", fmt: "json" }),
+    });
+    expect(unpaidPod.status).toBe(402);
+    expect(unpaidPod.headers.get("PAYMENT-REQUIRED")).toBeTruthy();
+    expect(unpaidPod.headers.get("WWW-Authenticate")).toContain("Payment");
+    const unpaidPodJson = (await unpaidPod.json()) as any;
+    expect(unpaidPodJson.extensions?.bazaar?.info?.input?.method).toBe("POST");
+
+    // Solvency invariant still holds after trials + paid REST unlocks
+    const statsRes = await worker.fetch("http://milkycache.dev/stats");
+    expect(statsRes.status).toBe(200);
+    expect(((await statsRes.json()) as any).solvency_invariant_ok).toBe(true);
+  }, 30_000);
 });

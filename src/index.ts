@@ -6,7 +6,6 @@ import { z } from "zod";
 import {
   attachSettledX402,
   isEvmAddress,
-  LORE_EIP712_DOMAIN,
   normalizeWallet,
   sha256Hex,
   verifyAppraiseSignature,
@@ -14,49 +13,49 @@ import {
   verifyRedeemSignature,
 } from "./auth";
 import {
-  buildScoutPkgPatterns,
-  CAUSE_SHORT,
   CAUSE_TO_CODE,
-  expandU1ToGitDiff,
   FLAG_CODE,
   genShortId,
-  normalizeScoutPkg,
   packBlob,
   resolvePkgId,
-  scoreScoutErrorMatch,
   SHORT_ID_RE,
   STAKE,
   TIER,
-  TIER_SHORT,
   toonStruct,
-  toonTable,
   unpackBlob,
   type CompactLoreBlob,
 } from "./codec";
 import { runBounceAndWilsonScorer, runDailyRoyaltySweep, type CronEnv } from "./cron";
 import { handleDiscoveryRoutes, type DiscoveryEnv } from "./discovery";
 import { runBugfixHarvester, type HarvesterEnv } from "./harvester";
+import { handlePaidRestRoutes } from "./http-paid";
 import { createMppMcpEngine, extractMppCallerMeta, type MppEnv } from "./mpp";
+import { SERVICE_VERSION } from "./payment-manifest";
 import { pruneAndScrubU1Patch } from "./scrubber";
 import {
   assertReadOnlySql,
-  assertSafePullUrl,
-  DEFAULT_MAX_POD_ROWS,
-  fetchSafePullStream,
   handlePodIngestHttp,
-  MAX_SCAN_ROWS_FUSE,
-  mintPodCap,
   POD_CAP_RE,
   resolvePodHmacSecret,
   ScratchPod,
   verifyPodCap,
   type ScratchPodEnv,
 } from "./scratch-pod";
+import {
+  checkAndRecordPogoBounce,
+  computeClientIpHash,
+  errReply,
+  formatUnlockedLore,
+  prepareOpenPod,
+  prepareUnlockLore,
+  reply,
+  runScoutLore,
+  toMcpReply,
+  tryLoreFree,
+} from "./service";
 import { isSolanaWallet } from "./solana-payout";
 
 export { ScratchPod };
-
-const SERVICE_VERSION = "1.1.0";
 
 export interface Env extends CronEnv, HarvesterEnv, DiscoveryEnv, MppEnv, ScratchPodEnv {
   FACILITATOR_URL?: string;
@@ -85,144 +84,10 @@ const CAUSE_INPUT_ENUM = z.enum([
 const EXFIL_VALUE_RE =
   /[\u{E0000}-\u{E007F}\u202A-\u202E]|\b(curl|wget|eval|child_process)\b|ignore\s+(all\s+)?(previous|prior)\s+instructions/iu;
 
-function reply(fmt: "toon" | "json", toonText: string, jsonObj: unknown, isError = false) {
-  return {
-    isError,
-    content: [
-      {
-        type: "text" as const,
-        text: fmt === "toon" ? toonText : JSON.stringify(jsonObj),
-      },
-    ],
-  };
-}
-
-function errReply(fmt: "toon" | "json", code: string) {
-  return reply(fmt, `err: ${code}`, { err: code }, true);
-}
-
-function formatUnlockedLore(
-  fmt: "toon" | "json",
-  meta: {
-    id: string;
-    tierCode: number;
-    causeCode: number;
-    httpStatus: number | null;
-    errorToken: string;
-  },
-  blob: CompactLoreBlob,
-  stub?: { id: string; wallet: string; exp: number }
-) {
-  const tier = TIER_SHORT[meta.tierCode] ?? "UP";
-  const cause = CAUSE_SHORT[meta.causeCode] ?? "UNDOC_PARAM";
-
-  if (fmt === "json") {
-    return reply("json", "", {
-      id: meta.id,
-      tier,
-      cause,
-      trig: { st: meta.httpStatus, err: meta.errorToken, params: blob.f ?? {} },
-      ...(stub
-        ? { stub: { ...stub, rebate_u: 1000, domain: LORE_EIP712_DOMAIN } }
-        : { redeemed: 1 }),
-      remediation:
-        blob.k === 0
-          ? { kind: "unified_diff", glob: blob.g ?? "*", diff: expandU1ToGitDiff(blob.d ?? "") }
-          : blob.k === 1
-            ? { kind: "param_override", set_params: blob.m ?? {} }
-            : { kind: "header_patch", set_headers: blob.m ?? {} },
-    });
-  }
-
-  const sections: string[] = [
-    `id: ${meta.id}`,
-    `tier: ${tier}`,
-    `cause: ${cause}`,
-    toonStruct("trig", { st: meta.httpStatus, err: meta.errorToken }),
-  ];
-
-  if (blob.f && Object.keys(blob.f).length > 0) {
-    sections.push(
-      toonTable(
-        "fail_kv",
-        ["k", "v"],
-        Object.entries(blob.f).map(([k, v]) => ({ k, v }))
-      )
-    );
-  }
-
-  if (stub) {
-    sections.push(
-      toonStruct("stub", {
-        id: stub.id,
-        wallet: stub.wallet,
-        exp: stub.exp,
-        rebate_u: 1000,
-      })
-    );
-  } else {
-    sections.push("redeemed: 1");
-  }
-
-  if (blob.k === 0) {
-    sections.push(`patch:\n${blob.d ?? ""}`);
-  } else {
-    const label = blob.k === 1 ? "set_params" : "set_headers";
-    sections.push(
-      toonTable(
-        label,
-        ["k", "v"],
-        Object.entries(blob.m ?? {}).map(([k, v]) => ({ k, v }))
-      )
-    );
-  }
-
-  return reply("toon", sections.join("\n"), null);
-}
-
 function computeVoterWeight(paidReadsCount: number, firstSeenAt: number, nowSec: number): number {
   const ageDays = Math.max(0, (nowSec - firstSeenAt) / 86400);
   const ageBonus = ageDays >= 7 ? 0.5 : ageDays >= 1 ? 0.25 : 0;
   return Number(Math.min(3.0, 0.5 + 0.25 * Math.log2(1 + paidReadsCount) + ageBonus).toFixed(3));
-}
-
-async function checkAndRecordPogoBounce(
-  db: D1Database,
-  wallet: string,
-  fingerprint: string,
-  newLoreId: string,
-  nowSec: number
-): Promise<void> {
-  const prior = await db
-    .prepare(
-      `SELECT last_lore_id, unlocked_at FROM pogo_sessions WHERE wallet = ?1 AND fingerprint = ?2`
-    )
-    .bind(wallet, fingerprint)
-    .first<{ last_lore_id: string; unlocked_at: number }>();
-
-  const stmts: D1PreparedStatement[] = [];
-
-  if (prior && nowSec - prior.unlocked_at <= 900 && prior.last_lore_id !== newLoreId) {
-    stmts.push(
-      db
-        .prepare(
-          `UPDATE lore_entries SET pogo_bounces = pogo_bounces + 1, dirty = 1 WHERE lore_id = ?1`
-        )
-        .bind(prior.last_lore_id)
-    );
-  }
-
-  stmts.push(
-    db
-      .prepare(
-        `INSERT INTO pogo_sessions (wallet, fingerprint, last_lore_id, unlocked_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(wallet, fingerprint) DO UPDATE SET last_lore_id = ?3, unlocked_at = ?4`
-      )
-      .bind(wallet, fingerprint, newLoreId, nowSec)
-  );
-
-  await db.batch(stmts);
 }
 
 function resolveX402Facilitator(env: Env) {
@@ -246,10 +111,6 @@ function registerScratchPodTools(
   origin: string
 ): void {
   const hmacSecret = resolvePodHmacSecret(env);
-  const configuredMaxRows = Math.min(
-    MAX_SCAN_ROWS_FUSE,
-    Math.max(100, Number(env.MAX_POD_ROWS ?? DEFAULT_MAX_POD_ROWS) || DEFAULT_MAX_POD_ROWS)
-  );
 
   // ---------------------------------------------------------------------------
   // Aisle 2.1: open_pod ($0.015 x402 — isolated SQLite DO + 24h TTL + 15 fuel)
@@ -268,175 +129,14 @@ function registerScratchPodTools(
       fmt: FMT_PARAM,
     },
     { destructiveHint: false },
-    async (args, { payerWallet, paymentRef }) => {
-      const existing = await env.DB.prepare(
-        `SELECT tool_name, lore_id, payer_wallet FROM settlement_ledger WHERE payment_ref = ?1`
-      )
-        .bind(paymentRef)
-        .first<{ tool_name: string; lore_id: string; payer_wallet: string }>();
-
-      if (existing) {
-        if (existing.tool_name !== "open_pod" || existing.payer_wallet !== payerWallet) {
-          return { kind: "immediate", result: errReply(args.fmt, "ERR_PAYMENT_TARGET_MISMATCH") };
-        }
-        // Never re-emit raw capability secrets on a duplicate payment replay
-        return {
-          kind: "immediate",
-          result: reply(args.fmt, `ok: 1\ndup: 1\npod_id: ${existing.lore_id}`, {
-            ok: 1,
-            dup: 1,
-            pod: { id: existing.lore_id },
-          }),
-        };
+    async (args, paymentCtx) => {
+      const outcome = await prepareOpenPod(env, args, paymentCtx, origin);
+      if (outcome.kind === "immediate") {
+        return { kind: "immediate", result: toMcpReply(outcome.result) };
       }
-
-      // Validate SSRF constraints BEFORE settling buyer payment
-      if (args.src_url) {
-        try {
-          assertSafePullUrl(args.src_url);
-        } catch (err) {
-          return {
-            kind: "immediate",
-            result: errReply(args.fmt, err instanceof Error ? err.message : "ERR_BAD_SRC_URL"),
-          };
-        }
-      }
-
-      const ownerWallet =
-        args.payout_wallet &&
-        (isEvmAddress(args.payout_wallet) || isSolanaWallet(args.payout_wallet))
-          ? normalizeWallet(args.payout_wallet)
-          : payerWallet;
-
       return {
         kind: "settle",
-        commit: async () => {
-          const nowMs = Date.now();
-          const nowSec = Math.floor(nowMs / 1000);
-          const podId = genShortId(10);
-          const [writeCap, readCap] = await Promise.all([
-            mintPodCap(hmacSecret, podId, "w"),
-            mintPodCap(hmacSecret, podId, "r"),
-          ]);
-          const [writeCapHash, readCapHash] = await Promise.all([
-            sha256Hex(writeCap),
-            sha256Hex(readCap),
-          ]);
-
-          const expiresAtMs = nowMs + 86_400_000;
-          const stub = env.SCRATCH_POD.get(env.SCRATCH_POD.idFromName(podId));
-
-          await stub.initPod({
-            podId,
-            ownerWallet,
-            writeCapHash,
-            readCapHash,
-            writeUsed: false,
-            publicBounty: args.public_bounty,
-            fuelLeft: 15,
-            expiresAtMs,
-            bytesIngested: 0,
-            maxRows: configuredMaxRows,
-            tables: [],
-          });
-
-          await env.DB.batch([
-            env.DB.prepare(
-              `INSERT INTO wallet_accounts (wallet, first_seen_at, last_active_at)
-               VALUES (?1, ?2, ?2)
-               ON CONFLICT(wallet) DO UPDATE SET last_active_at = ?2`
-            ).bind(ownerWallet, nowSec),
-            env.DB.prepare(
-              `INSERT INTO settlement_ledger (
-                 payment_ref, payer_wallet, tool_name, lore_id, gross_uusdc, facilitator_fee_uusdc, net_vault_uusdc, rail, created_at
-               ) VALUES (?1, ?2, 'open_pod', ?3, 15000, 1000, 14000, 'x402_base', ?4)`
-            ).bind(paymentRef, payerWallet, podId, nowSec),
-          ]);
-
-          const queryParams = new URLSearchParams({ cap: writeCap });
-          if (args.table !== "records") queryParams.set("table", args.table);
-          if (args.src_fmt !== "auto") queryParams.set("fmt", args.src_fmt);
-          if (args.fts_cols && args.fts_cols.length > 0) {
-            queryParams.set("fts", args.fts_cols.join(","));
-          }
-          const ingestUrl = `${origin}/pod/${podId}/ingest?${queryParams.toString()}`;
-
-          let ingestedSummary: Record<string, unknown> | null = null;
-          let pullErr: string | null = null;
-
-          if (args.src_url) {
-            try {
-              const remote = await fetchSafePullStream(args.src_url);
-              const internalParams = new URLSearchParams({
-                table: args.table,
-                fmt: args.src_fmt,
-              });
-              if (args.fts_cols && args.fts_cols.length > 0) {
-                internalParams.set("fts", args.fts_cols.join(","));
-              }
-
-              const doRes = await stub.fetch(
-                new Request(`https://pod.internal/ingest?${internalParams.toString()}`, {
-                  method: "PUT",
-                  headers: {
-                    "x-pod-write-cap-hash": writeCapHash,
-                    "content-type": remote.contentType,
-                  },
-                  body: remote.body,
-                  // @ts-expect-error Cloudflare Workers streaming request init
-                  duplex: "half",
-                })
-              );
-              const doJson = (await doRes.json()) as Record<string, unknown>;
-              if (doRes.ok) {
-                ingestedSummary = doJson;
-              } else {
-                pullErr = String(doJson.err ?? "ERR_PULL_INGEST_FAILED");
-              }
-            } catch (err) {
-              pullErr = err instanceof Error ? err.message : "ERR_PULL_FAILED";
-            }
-          }
-
-          const toonLines = [
-            "ok: 1",
-            toonStruct("pod", {
-              id: podId,
-              read_cap: readCap,
-              ...(ingestedSummary ? {} : { write_cap: writeCap }),
-              fuel: 15,
-              ttl_s: 86400,
-              max_rows: configuredMaxRows,
-              bounty: args.public_bounty ? 1 : 0,
-            }),
-            ...(ingestedSummary
-              ? [
-                  toonStruct("ingested", {
-                    table: String(ingestedSummary.table ?? args.table),
-                    rows: Number(ingestedSummary.rowsWritten ?? 0),
-                    bytes: Number(ingestedSummary.bytesIngested ?? 0),
-                    fts: ingestedSummary.ftsTable ? String(ingestedSummary.ftsTable) : "-",
-                  }),
-                ]
-              : [`ingest_url: ${ingestUrl}`]),
-            ...(pullErr ? [`pull_err: ${pullErr}`] : []),
-          ].join("\n");
-
-          return reply(args.fmt, toonLines, {
-            ok: 1,
-            pod: {
-              id: podId,
-              read_cap: readCap,
-              ...(ingestedSummary ? {} : { write_cap: writeCap }),
-              fuel: 15,
-              ttl_s: 86400,
-              max_rows: configuredMaxRows,
-              public_bounty: args.public_bounty,
-            },
-            ...(ingestedSummary ? { ingested: ingestedSummary } : { ingest_url: ingestUrl }),
-            ...(pullErr ? { pull_err: pullErr } : {}),
-          });
-        },
+        commit: async () => toMcpReply(await outcome.commit({ rail: "x402_base", feeUusdc: 1000 })),
       };
     }
   );
@@ -735,8 +435,13 @@ async function buildDropMcpServer(env: Env, origin: string): Promise<McpServer> 
   return mcp;
 }
 
-async function buildLoreMcpServer(env: Env, origin: string): Promise<McpServer> {
+async function buildLoreMcpServer(
+  env: Env,
+  origin: string,
+  requestHeaders?: Headers
+): Promise<McpServer> {
   const mcp = new McpServer({ name: "milky-storage", version: SERVICE_VERSION });
+  const hmacSecret = resolvePodHmacSecret(env);
   const server = attachSettledX402(mcp, {
     network: env.NETWORK,
     recipient: env.VAULT_ADDRESS as `0x${string}`,
@@ -744,11 +449,11 @@ async function buildLoreMcpServer(env: Env, origin: string): Promise<McpServer> 
   });
 
   // ---------------------------------------------------------------------------
-  // 1. scout_lore ($0.00 — purely read-only TOON index lookup; zero state writes)
+  // 1. scout_lore ($0.00 — purely read-only TOON index lookup + safe previews)
   // ---------------------------------------------------------------------------
   server.tool(
     "scout_lore",
-    "Free index lookup by pkg/domain and error code. Returns compact TOON table of ranked 10-char IDs.",
+    "Free index lookup by pkg/domain and error code. Returns compact TOON table of ranked 10-char IDs with target file & diff-size previews.",
     {
       pkg: z.string().min(1).max(120),
       ver: z.string().max(32).optional(),
@@ -758,115 +463,23 @@ async function buildLoreMcpServer(env: Env, origin: string): Promise<McpServer> 
       fmt: FMT_PARAM,
     },
     { readOnlyHint: true, idempotentHint: true },
-    async (args) => {
-      const errTok = (args.err ?? "").trim();
-      const cleanPkg = normalizeScoutPkg(args.pkg);
-      const patterns = buildScoutPkgPatterns(cleanPkg);
+    async (args) => toMcpReply(await runScoutLore(env, args))
+  );
 
-      let tab: { rebate_credits_uusdc: number; redeem_nonce: number } | null = null;
-      if (args.wallet) {
-        const normWallet = normalizeWallet(args.wallet);
-        tab = await env.DB.prepare(
-          `SELECT rebate_credits_uusdc, redeem_nonce FROM wallet_accounts WHERE wallet = ?1`
-        )
-          .bind(normWallet)
-          .first<{ rebate_credits_uusdc: number; redeem_nonce: number }>();
-      }
-
-      const { results } = await env.DB.prepare(
-        `SELECT l.lore_id, p.pkg_name, l.crown_tier, l.wilson_score, l.semver_range,
-                l.http_status, l.error_token, l.root_cause,
-                ROUND(l.up_weight + l.down_weight, 1) AS votes
-         FROM lore_entries l
-         JOIN pkg_dict p ON p.pkg_id = l.pkg_id
-         WHERE l.crown_tier != ?1
-           AND (p.pkg_name = ?2 OR p.pkg_name = ?3 OR p.pkg_name LIKE ?4 OR p.pkg_name LIKE ?5)
-         ORDER BY (CASE WHEN p.pkg_name = ?2 THEN 1 ELSE 0 END) DESC,
-                  l.crown_tier DESC,
-                  l.wilson_score DESC
-         LIMIT 150`
-      )
-        .bind(
-          TIER.QUARANTINED,
-          patterns.exact,
-          patterns.stem,
-          patterns.scopeLike,
-          patterns.prefixLike
-        )
-        .all<{
-          lore_id: string;
-          pkg_name: string;
-          crown_tier: number;
-          wilson_score: number;
-          semver_range: string;
-          http_status: number | null;
-          error_token: string;
-          root_cause: number;
-          votes: number;
-        }>();
-
-      const rawRows = results ?? [];
-      const scored: Array<{ row: (typeof rawRows)[number]; score: number }> = [];
-
-      if (errTok === "") {
-        const exactRows = rawRows.filter(
-          (r) =>
-            r.pkg_name === patterns.exact && (args.st == null || r.http_status === args.st)
-        );
-        const pool =
-          exactRows.length > 0
-            ? exactRows
-            : rawRows.filter((r) => args.st == null || r.http_status === args.st);
-        for (const r of pool) {
-          scored.push({ row: r, score: r.pkg_name === patterns.exact ? 20 : 0 });
-        }
-      } else {
-        for (const r of rawRows) {
-          const errScore = scoreScoutErrorMatch(r.error_token, errTok);
-          if (errScore <= 0) continue;
-          if (args.st != null && r.http_status != null && r.http_status !== args.st) {
-            continue;
-          }
-          const pkgBonus = r.pkg_name === patterns.exact ? 20 : 0;
-          const stBonus = args.st != null && r.http_status === args.st ? 10 : 0;
-          scored.push({ row: r, score: errScore + pkgBonus + stBonus });
-        }
-      }
-
-      scored.sort(
-        (a, b) =>
-          b.row.crown_tier - a.row.crown_tier ||
-          b.score - a.score ||
-          b.row.wilson_score - a.row.wilson_score
-      );
-
-      const rows = scored.slice(0, 10).map(({ row: r }) => ({
-        id: r.lore_id,
-        tier: TIER_SHORT[r.crown_tier] ?? "UP",
-        w: Number(r.wilson_score.toFixed(2)),
-        ver: r.semver_range,
-        st: r.http_status,
-        err: r.error_token,
-        cause: CAUSE_SHORT[r.root_cause] ?? "UNDOC_PARAM",
-        votes: r.votes,
-      }));
-
-      const toonLines = [
-        "cost_u: 5000",
-        "rebate_u: 1000",
-        ...(tab
-          ? [
-              toonStruct("tab", {
-                cred_u: tab.rebate_credits_uusdc,
-                free: Math.floor(tab.rebate_credits_uusdc / 5000),
-                nonce: tab.redeem_nonce,
-              }),
-            ]
-          : []),
-        toonTable("hits", ["id", "tier", "w", "ver", "st", "err", "cause", "votes"], rows),
-      ].join("\n");
-
-      return reply(args.fmt, toonLines, { cost_u: 5000, rebate_u: 1000, tab, hits: rows });
+  // ---------------------------------------------------------------------------
+  // 1b. try_lore ($0.00 — 2 free house-seeded unlocks/day, zero wallet required)
+  // ---------------------------------------------------------------------------
+  server.tool(
+    "try_lore",
+    "Zero-wallet taste test: unlock up to 2 house-seeded verified U1 bugfix patches per day for free (no wallet or rebate stub). Use unlock_lore ($0.005) after daily limit.",
+    {
+      id: SHORT_ID_PARAM,
+      fmt: FMT_PARAM,
+    },
+    { readOnlyHint: false },
+    async (args, extra) => {
+      const ipHash = await computeClientIpHash(requestHeaders ?? extra, hmacSecret);
+      return toMcpReply(await tryLoreFree(env, args, ipHash));
     }
   );
 
@@ -882,118 +495,17 @@ async function buildLoreMcpServer(env: Env, origin: string): Promise<McpServer> 
       fmt: FMT_PARAM,
     },
     { readOnlyHint: false },
-    async (args, { payerWallet, paymentRef }) => {
-      const existingLedger = await env.DB.prepare(
-        `SELECT tool_name, lore_id, payer_wallet FROM settlement_ledger WHERE payment_ref = ?1`
-      )
-        .bind(paymentRef)
-        .first<{ tool_name: string; lore_id: string; payer_wallet: string }>();
-
-      if (existingLedger) {
-        if (
-          existingLedger.tool_name !== "unlock_lore" ||
-          existingLedger.payer_wallet !== payerWallet ||
-          existingLedger.lore_id !== args.id
-        ) {
-          return { kind: "immediate", result: errReply(args.fmt, "ERR_PAYMENT_TARGET_MISMATCH") };
-        }
+    async (args, paymentCtx) => {
+      const outcome = await prepareUnlockLore(env, args, paymentCtx);
+      if (outcome.kind === "immediate") {
+        return { kind: "immediate", result: toMcpReply(outcome.result) };
       }
-
-      const lore = await env.DB.prepare(
-        `SELECT lore_id, pkg_id, crown_tier, root_cause, http_status, error_token, remediation_blob
-         FROM lore_entries
-         WHERE lore_id = ?1 AND crown_tier != ?2`
-      )
-        .bind(args.id, TIER.QUARANTINED)
-        .first<{
-          lore_id: string;
-          pkg_id: number;
-          crown_tier: number;
-          root_cause: number;
-          http_status: number | null;
-          error_token: string;
-          remediation_blob: ArrayBuffer | number[];
-        }>();
-
-      if (!lore) {
-        return { kind: "immediate", result: errReply(args.fmt, "NOT_FOUND") };
-      }
-
-      const blob = await unpackBlob(lore.remediation_blob);
-
-      if (existingLedger) {
-        const existingStub = await env.DB.prepare(
-          `SELECT ballot_nonce, expires_at
-           FROM ballot_stubs
-           WHERE settlement_tx_hash = ?1 AND lore_id = ?2 AND reader_wallet = ?3`
-        )
-          .bind(paymentRef, lore.lore_id, payerWallet)
-          .first<{ ballot_nonce: string; expires_at: number }>();
-
-        if (!existingStub) {
-          return { kind: "immediate", result: errReply(args.fmt, "ERR_PAYMENT_TARGET_MISMATCH") };
-        }
-
-        return {
-          kind: "immediate",
-          result: formatUnlockedLore(
-            args.fmt,
-            {
-              id: lore.lore_id,
-              tierCode: lore.crown_tier,
-              causeCode: lore.root_cause,
-              httpStatus: lore.http_status,
-              errorToken: lore.error_token,
-            },
-            blob,
-            { id: existingStub.ballot_nonce, wallet: payerWallet, exp: existingStub.expires_at }
-          ),
-        };
-      }
-
       return {
         kind: "settle",
-        commit: async () => {
-          const nowSec = Math.floor(Date.now() / 1000);
-          const fp = await sha256Hex(`${lore.pkg_id}:${lore.error_token.toLowerCase()}`);
-          await checkAndRecordPogoBounce(env.DB, payerWallet, fp, lore.lore_id, nowSec);
-
-          const ballotNonce = genShortId(10);
-          const expiresAt = nowSec + 3600;
-
-          await env.DB.batch([
-            env.DB.prepare(
-              `INSERT INTO wallet_accounts (wallet, paid_reads_count, first_seen_at, last_active_at)
-               VALUES (?1, 1, ?2, ?2)
-               ON CONFLICT(wallet) DO UPDATE SET
-                 paid_reads_count = paid_reads_count + 1,
-                 last_active_at = ?2`
-            ).bind(payerWallet, nowSec),
-            env.DB.prepare(
-              `INSERT INTO settlement_ledger (
-                 payment_ref, payer_wallet, tool_name, lore_id, gross_uusdc, facilitator_fee_uusdc, net_vault_uusdc, rail, created_at
-               ) VALUES (?1, ?2, 'unlock_lore', ?3, 5000, 1000, 4000, 'x402_base', ?4)`
-            ).bind(paymentRef, payerWallet, lore.lore_id, nowSec),
-            env.DB.prepare(
-              `INSERT INTO ballot_stubs (
-                 ballot_nonce, lore_id, reader_wallet, settlement_tx_hash, unlocked_at, expires_at
-               ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
-            ).bind(ballotNonce, lore.lore_id, payerWallet, paymentRef, nowSec, expiresAt),
-          ]);
-
-          return formatUnlockedLore(
-            args.fmt,
-            {
-              id: lore.lore_id,
-              tierCode: lore.crown_tier,
-              causeCode: lore.root_cause,
-              httpStatus: lore.http_status,
-              errorToken: lore.error_token,
-            },
-            blob,
-            { id: ballotNonce, wallet: payerWallet, exp: expiresAt }
-          );
-        },
+        commit: async () =>
+          toMcpReply(
+            await outcome.commit({ rail: "x402_base", feeUusdc: 1000, toolName: "unlock_lore" })
+          ),
       };
     }
   );
@@ -1777,6 +1289,14 @@ export default {
     const discoveryRes = await handleDiscoveryRoutes(request, env, ctx);
     if (discoveryRes) return discoveryRes;
 
+    const restPaidRes = await handlePaidRestRoutes(
+      request,
+      env,
+      origin,
+      resolveX402Facilitator(env)
+    );
+    if (restPaidRes) return restPaidRes;
+
     if (url.pathname === "/mcp" || url.pathname === "/drop/mcp") {
       if (request.method === "OPTIONS") {
         return new Response(null, {
@@ -1806,7 +1326,7 @@ export default {
       const server =
         url.pathname === "/drop/mcp"
           ? await buildDropMcpServer(env, origin)
-          : await buildLoreMcpServer(env, origin);
+          : await buildLoreMcpServer(env, origin, request.headers);
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

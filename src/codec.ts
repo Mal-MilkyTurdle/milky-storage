@@ -324,3 +324,56 @@ export function scoreScoutErrorMatch(storedToken: string, rawQuery: string): num
   }
   return best;
 }
+
+export interface PatchPreviewSummary {
+  kind: "patch" | "params" | "headers";
+  file: string;
+  added: number;
+  removed: number;
+  kvCount: number;
+  delta: string;
+  prUrl?: string;
+}
+
+/**
+ * Computes safe, non-spoilery preview metadata for an unpaid `scout_lore` row or `/lore/*` page.
+ * Surfaces target file glob, diff line counts (`+add/-del`), and optional upstream PR URL without
+ * leaking the actual patch lines or override values.
+ */
+export function summarizePatchPreview(blob: CompactLoreBlob): PatchPreviewSummary {
+  if (blob.k === 0) {
+    let added = 0;
+    let removed = 0;
+    let firstFile = blob.g?.trim() || "";
+    for (const line of (blob.d ?? "").split("\n")) {
+      if (line.startsWith("@") && !line.startsWith("@@")) {
+        if (!firstFile || firstFile === "*") firstFile = line.slice(1).trim();
+      } else if (line.startsWith("+") && !line.startsWith("+++")) {
+        added++;
+      } else if (line.startsWith("-") && !line.startsWith("---")) {
+        removed++;
+      }
+    }
+    return {
+      kind: "patch",
+      file: (firstFile || "*").slice(0, 72),
+      added,
+      removed,
+      kvCount: 0,
+      delta: `+${added}/-${removed}`,
+      ...(blob.u ? { prUrl: blob.u } : {}),
+    };
+  }
+
+  const kvCount = Object.keys(blob.m ?? {}).length;
+  const kind = blob.k === 1 ? "params" : "headers";
+  return {
+    kind,
+    file: kind,
+    added: 0,
+    removed: 0,
+    kvCount,
+    delta: `${kvCount}kv`,
+    ...(blob.u ? { prUrl: blob.u } : {}),
+  };
+}

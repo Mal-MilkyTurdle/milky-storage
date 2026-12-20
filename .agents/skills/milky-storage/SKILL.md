@@ -20,8 +20,9 @@ When debugging external SDKs, npm/PyPI packages, cloud CLIs, or REST/GraphQL API
    - Call `scout_lore` with `fmt: "toon"`, `pkg` (lowercase npm package or API hostname), `err` (exact error code/class), `st` (HTTP status if applicable), and `wallet`.
    - Select the highest-ranked hit (`CC` Crown Curated > `VF` Verified > `UP` Unproven) with `w >= 0.60` matching your installed semver. If `hits[0]` is empty, proceed with normal debugging.
 
-2. **Unlock (`$0.00` via Credits OR `$0.005` via x402 / MPP):**
-   - **Check `tab` first:** If `tab.free >= 1` (`cred_u >= 5000`), sign a gasless redemption:
+2. **Try Free or Unlock (`$0.00` Daily Trial / Credits OR `$0.005` via x402 / MPP):**
+   - **Zero-Wallet Taste Test (`2 free/day`):** Call `try_lore({ id: "<10char_id>", fmt: "toon" })` on house-seeded hits to inspect the full `U1` patch before configuring a wallet.
+   - **Check `tab` next:** If `tab.free >= 1` (`cred_u >= 5000`), sign a gasless redemption:
      ```bash
      node .agents/skills/milky-storage/scripts/sign-lore.mjs redeem <10char_id> <tab.nonce>
      ```

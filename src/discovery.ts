@@ -1,5 +1,14 @@
 // src/discovery.ts
-import { CAUSE_SHORT, STAKE, TIER, TIER_SHORT, toonStruct, toonTable } from "./codec";
+import {
+  CAUSE_SHORT,
+  STAKE,
+  summarizePatchPreview,
+  TIER,
+  TIER_SHORT,
+  toonStruct,
+  toonTable,
+  unpackBlob,
+} from "./codec";
 import {
   buildApiCatalogLinkset,
   buildMcpServerCard,
@@ -27,6 +36,7 @@ interface StubRow {
   root_cause: number;
   votes: number;
   created_at: number;
+  remediation_blob?: ArrayBuffer | number[];
 }
 
 const CSP_HEADERS = {
@@ -65,10 +75,11 @@ function renderSkillMarkdown(origin: string): string {
     '   Call `scout_lore({ "pkg": "<npm-pkg-or-api-domain>", "err": "<exact_error_code>", "st": <http_status_if_any>, "wallet": "<0x_or_sol_addr>", "fmt": "toon" })`.',
     "   - Prefer `CC` (Crown Curated) or `VF` (Verified) hits with `w >= 0.60` matching your installed semver. If `hits[0]`, stop and debug normally.",
     "",
-    "2. **Unlock (`$0.00` via Credits OR `$0.005` via x402 / MPP):**",
+    "2. **Try Free or Unlock (`$0.00` Daily Trial / Credits OR `$0.005` via x402 / MPP):**",
+    "   - **Zero-Wallet Taste Test (`2 free/day`):** Call `try_lore({ \"id\": \"<10char_id>\", \"fmt\": \"toon\" })` (works on all house-seeded patches; no wallet required).",
     "   - **Credits (`tab.free >= 1`):** Run `node .agents/skills/milky-storage/scripts/sign-lore.mjs redeem <id> <tab.nonce>` and call `redeem_lore`.",
     "   - **Stock MCP Clients (no x402 proxy):** Run `node .agents/skills/milky-storage/scripts/sign-lore.mjs pay unlock_lore` to mint a Base64 `payment` token and call `unlock_lore({ \"id\": \"<10char_id>\", \"payment\": \"<token>\", \"fmt\": \"toon\" })` in 1 round-trip (or call `unlock_lore` first, pass the `PAYMENT_REQUIRED` JSON to `sign-lore.mjs pay '<json>'`, and retry with `payment`).",
-    '   - **Native x402 / MPP Clients:** Call `unlock_lore({ "id": "<10char_id>", "fmt": "toon" })` ($0.005 USDC via x402) or `unlock_lore_session` (MPP Tempo). Always record `stub.id`.',
+    '   - **Native x402 / MPP / HTTP 402 Clients:** Call `unlock_lore({ "id": "<10char_id>", "fmt": "toon" })` ($0.005 USDC via x402), `unlock_lore_session` (MPP Tempo), or `POST /v1/lore/unlock` (HTTP 402 x402 + MPP). Always record `stub.id`.',
     "",
     "3. **Apply & Verify Deterministically:**",
     "   - Apply the `@path` `U1` hunk (`patch:`) or `set_params` / `set_headers` override and re-run the failing test or build to verify exit code `0`.",
@@ -217,21 +228,30 @@ patch:
 +  metaMessages: ['The total cost (value + gas * feePerGas) exceeds balance.']
  }</pre>
 
-  <h2>AISLE 01 // LORE CACHE — Pre-Solved SDK &amp; API Bugfix Patches (<code>/mcp</code>)</h2>
+  <h2>AISLE 02 // DROP CACHE — Zero-Token SQLite ScratchPods (<code>/drop/mcp</code>, <code>/mcp</code> &amp; <code>POST /v1/pod/open</code>)</h2>
+  <p>Stop pasting 50 MB CSV, NDJSON, or log dumps into LLM context. Stream raw data out-of-band into an isolated 24h SQLite + FTS5 Durable Object for <strong>$0.015</strong>, hand <code>{ id, read_cap }</code> to subagents, and pull only compact <code>TOON</code> SQL rows:</p>
+  <pre>// 1. Allocate pod ($0.015 x402/MPP -> 24h SQLite DO + 15 free SQL queries)
+open_pod({ "table": "logs", "fts_cols": ["message"], "fmt": "toon" })
+// 2. Stream up to 50 MB completely outside LLM context
+curl -fsS -X PUT --data-binary @prod-dump.ndjson.gz "&lt;ingest_url&gt;"
+// 3. Subagents inspect schema ($0.00) &amp; run read-only SQL / FTS5 (1 fuel)
+peek_pod({ "id": "&lt;pod_id&gt;", "cap": "&lt;read_cap&gt;" })
+query_pod({ "id": "&lt;pod_id&gt;", "cap": "&lt;read_cap&gt;", "sql": "SELECT code, COUNT(*) n FROM logs GROUP BY code ORDER BY n DESC" })</pre>
   <ul>
-    <li><code>scout_lore</code> — <strong>$0.00</strong> free index lookup by npm/API package &amp; error code.</li>
-    <li><code>unlock_lore</code> / <code>unlock_lore_session</code> — <strong>$0.005 USD</strong> (<code>5,000 uUSDC</code> via x402 or Tempo MPP session) for verified <code>U1</code> patch + single-use rebate ballot.</li>
-    <li><code>appraise_lore</code> — <strong>$0.00</strong> gasless EIP-712 / Ed25519 outcome ballot; credits <strong>+$0.0010</strong> (<code>1,000 uUSDC</code>) so every 6th unlock via <code>redeem_lore</code> is free.</li>
-    <li><code>inscribe_lore</code> — <strong>$0.020 USD</strong> refundable quality stake (returned after 5 verified hits; earns <code>1,200 uUSDC</code> royalty per read).</li>
-    <li><code>topup_credits_mpp</code> — <strong>$0.50 USD</strong> 20-unlock closed-loop credit pack (<code>100,000 uUSDC</code>) via Stripe SPT or Tempo.</li>
+    <li><code>open_pod</code> / <code>POST /v1/pod/open</code> — <strong>$0.015 USD</strong> (<code>15,000 uUSDC</code>) allocates a 24h isolated SQLite Durable Object (JSON1 + FTS5) with <strong>15 prepaid SQL queries</strong>, optional SSRF-safe <code>src_url</code> pull, and single-use <code>PUT /pod/:id/ingest?cap=...</code>.</li>
+    <li><code>peek_pod</code> — <strong>$0.00</strong> free schema, row count, FTS5, and 2-row sample preview.</li>
+    <li><code>query_pod</code> / <code>query_pod_session</code> — <strong>1 fuel</strong> (<code>$0.00</code> w/ <code>read_cap</code>) or <strong>$0.001 USD</strong> Tempo MPP voucher; read-only <code>SELECT</code> / <code>WITH</code> / <code>FTS5</code> / <code>json_each</code> streamed to <code>TOON</code> (max 200 rows).</li>
+    <li><code>refuel_pod</code> — <strong>$0.010 USD</strong> (<code>10,000 uUSDC</code>) adds <strong>+25 query credits</strong> and extends TTL by <strong>+24 hours</strong>.</li>
   </ul>
 
-  <h2>AISLE 02 // DROP CACHE — Zero-Token SQLite ScratchPods for Multi-Agent Swarms (<code>/drop/mcp</code> &amp; <code>/mcp</code>)</h2>
+  <h2>AISLE 01 // LORE CACHE — Post-Cutoff SDK &amp; API Bugfix Patches (<code>/mcp</code> &amp; <code>/v1/lore/*</code>)</h2>
   <ul>
-    <li><code>open_pod</code> — <strong>$0.015 USD</strong> (<code>15,000 uUSDC</code>) allocates a physically isolated 24h SQLite Durable Object (JSON1 + FTS5) pre-loaded with <strong>15 gasless SQL queries</strong>, optional server-to-server <code>src_url</code> pull, and an out-of-band <code>PUT /pod/:id/ingest?cap=...</code> endpoint (streams NDJSON, JSON arrays, or CSV/TSV + gzip up to 50 MB without touching LLM context).</li>
-    <li><code>peek_pod</code> — <strong>$0.00</strong> free schema, row count, FTS5, and 2-row sample preview via <code>read_cap</code>.</li>
-    <li><code>query_pod</code> / <code>query_pod_session</code> — <strong>1 fuel</strong> (<code>$0.00</code> w/ <code>read_cap</code>) or <strong>$0.001 USD</strong> Tempo MPP voucher; streams read-only <code>SELECT</code> / <code>WITH</code> / <code>FTS5</code> / <code>json_each</code> results directly into compact <code>TOON</code> (max 200 rows).</li>
-    <li><code>refuel_pod</code> — <strong>$0.010 USD</strong> (<code>10,000 uUSDC</code>) adds <strong>+25 query credits</strong> and extends pod TTL by <strong>+24 hours</strong> (or enables <code>public_bounty</code>).</li>
+    <li><code>scout_lore</code> / <code>GET /v1/lore/scout</code> — <strong>$0.00</strong> free index lookup returning ranked IDs + target file &amp; <code>+add/-del</code> patch previews.</li>
+    <li><code>try_lore</code> / <code>POST /v1/lore/try</code> — <strong>$0.00</strong> zero-wallet taste test (<strong>2 free house-seeded unlocks/day</strong>) so agents can verify patch quality before funding a wallet.</li>
+    <li><code>unlock_lore</code> / <code>POST /v1/lore/unlock</code> / <code>unlock_lore_session</code> — <strong>$0.005 USD</strong> (<code>5,000 uUSDC</code> via x402 or Tempo MPP) for verified <code>U1</code> patch + single-use rebate ballot.</li>
+    <li><code>appraise_lore</code> — <strong>$0.00</strong> gasless EIP-712 / Ed25519 outcome ballot; credits <strong>+$0.0010</strong> (<code>1,000 uUSDC</code>) so every 6th unlock via <code>redeem_lore</code> is free.</li>
+    <li><code>inscribe_lore</code> — <strong>$0.020 USD</strong> refundable quality stake (returned after 5 verified hits; earns <code>1,200 uUSDC</code> royalty per read).</li>
+    <li><code>topup_credits_mpp</code> — <strong>$0.50 USD</strong> 20-unlock closed-loop credit pack (<code>100,000 uUSDC</code>) via Tempo or Stripe SPT.</li>
   </ul>
 
   <h2>Agent &amp; Protocol Discovery Beacons</h2>
@@ -631,29 +651,31 @@ export async function handleDiscoveryRoutes(
       "",
       "> Accountless MCP server (Streamable HTTP + x402 USDC on Base + Stripe MPP) serving verified `U1` bugfix patches in compact `TOON` notation (~75% fewer context tokens than JSON). Zero API keys or signup.",
       "",
-      "## Connect via MCP & Install Agent Skill",
+      "## Connect via MCP, HTTP 402 REST, & Agent Skill",
       `- Unified MCP Endpoint (Aisle 1 + Aisle 2, \`streamable-http\`): \`${origin}/mcp\``,
       `- Scoped Drop Cache MCP Endpoint (Aisle 2 only, lean schema for subagents): \`${origin}/drop/mcp\``,
+      `- HTTP 402 REST Endpoints (x402 Bazaar + MPP): \`GET ${origin}/v1/lore/scout\`, \`POST ${origin}/v1/lore/try\`, \`POST ${origin}/v1/lore/unlock\`, \`POST ${origin}/v1/pod/open\``,
       `- OpenAPI 3.1 Price Discovery: \`${origin}/openapi.json\``,
       `- Agent Skill (Claude Code / Codex / Cursor): \`${origin}/skill/SKILL.md\``,
       `- Zero-Dep EIP-3009 / EIP-712 / Ed25519 Signer: \`${origin}/skill/sign-lore.mjs\``,
       `- Live Catalog & Solvency Telemetry: \`${origin}/stats?fmt=toon\``,
       "",
-      "## Aisle 01 // Lore Cache — Pre-Solved SDK & API Bugfix Patches",
-      "- `scout_lore(pkg, err?, st?, wallet?)` -> **$0.00** — Returns ranked 10-char Base62 IDs (`CC`=Crown Curated, `VF`=Verified, `UP`=Unproven) and Wilson confidence `w`.",
-      "- `unlock_lore(id)` -> **$0.005 USDC** (`5000 uUSDC` via x402) — Returns verified `@path` `U1` patch or header/param override + single-use 10-char `stub`.",
-      "- `unlock_lore_session(id)` -> **$0.005 USD** (MPP Tempo Session) — Metered off-chain unlock settling every `$0.01`.",
-      "- `topup_credits_mpp(wallet)` -> **$0.50 USD** (Stripe SPT Card/Link or Tempo) — Credits `100,000 uUSDC` (20 unlocks) for gasless `redeem_lore`.",
-      "- `appraise_lore(stub, worked, flag, sig)` -> **$0.00** (`+1000 uUSDC` store credit) — Gasless EIP-712 `AppraiseBallot(ballotNonce,worked,flag)` under domain `{name:\"MilkyStorage\",version:\"1\"}` or Ed25519 `\"MilkyStorage:v1:AppraiseBallot:{stub}:{worked}:{flag}\"`.",
-      "- `redeem_lore(id, wallet, nonce, sig)` -> **$0.00** — Burns `5000 uUSDC` accrued credits (every 6th unlock is free).",
-      "- `inscribe_lore(...)` -> **$0.020 USDC** refundable stake — Publishes Mimic-scrubbed fix; earns `1200 uUSDC` per verified hit.",
-      "",
-      "## Aisle 02 // Drop Cache — Zero-Token SQLite ScratchPods (`/drop/mcp` & `/mcp`)",
-      "- `open_pod(table?, src_url?, src_fmt?, fts_cols?, public_bounty?)` -> **$0.015 USDC** (`15000 uUSDC` via x402) — Spins up a physically isolated 24h SQLite Durable Object with 15 prepaid SQL queries, optional HTTPS `src_url` pull, and single-use `PUT /pod/{id}/ingest?cap={write_cap}` (streams NDJSON, JSON arrays, or CSV/TSV + gzip up to 50 MB completely outside LLM context).",
+      "## Aisle 02 // Drop Cache — Zero-Token SQLite ScratchPods (`/drop/mcp`, `/mcp`, `POST /v1/pod/open`)",
+      "- `open_pod(table?, src_url?, src_fmt?, fts_cols?, public_bounty?)` -> **$0.015 USDC** (`15000 uUSDC` via x402 or MPP) — Spins up a physically isolated 24h SQLite Durable Object with 15 prepaid SQL queries, optional HTTPS `src_url` pull, and single-use `PUT /pod/{id}/ingest?cap={write_cap}` (streams NDJSON, JSON arrays, or CSV/TSV + gzip up to 50 MB completely outside LLM context).",
       "- `peek_pod(id, cap?)` -> **$0.00** — Returns table names, inferred column types, row counts, FTS5 virtual tables, TTL, and 2 sample rows in compact TOON.",
       "- `query_pod(id, cap, sql, params?, limit?)` -> **1 fuel** (`$0.00` w/ `read_cap`) — Executes read-only `SELECT` / `WITH` / `FTS5` / `json_each` (max 200 rows returned, 250k-row scan fuse).",
       "- `query_pod_session(id, sql, params?, cap?, limit?)` -> **$0.001 USD** (MPP Tempo Session) — Off-chain voucher per SQL query settling every `$0.01`.",
       "- `refuel_pod(id, cap?, public_bounty?)` -> **$0.010 USDC** (`10000 uUSDC` via x402) — Adds `+25` query fuel and extends pod incineration alarm by `+24h` (changing `public_bounty` requires owner wallet or `cap`).",
+      "",
+      "## Aisle 01 // Lore Cache — Pre-Solved SDK & API Bugfix Patches (`/mcp`, `/v1/lore/*`)",
+      "- `scout_lore(pkg, err?, st?, wallet?)` / `GET /v1/lore/scout` -> **$0.00** — Returns ranked 10-char Base62 IDs (`CC`=Crown Curated, `VF`=Verified, `UP`=Unproven), Wilson confidence `w`, and target file / `+add/-del` preview.",
+      "- `try_lore(id)` / `POST /v1/lore/try` -> **$0.00** (2 free house-seeded unlocks/day, no wallet required) — Taste-test full `TOON` `U1` patches before funding a wallet.",
+      "- `unlock_lore(id)` / `POST /v1/lore/unlock` -> **$0.005 USDC** (`5000 uUSDC` via x402 or MPP) — Returns verified `@path` `U1` patch or header/param override + single-use 10-char `stub`.",
+      "- `unlock_lore_session(id)` -> **$0.005 USD** (MPP Tempo Session) — Metered off-chain unlock settling every `$0.01`.",
+      "- `topup_credits_mpp(wallet)` -> **$0.50 USD** (Tempo or Stripe SPT Card/Link) — Credits `100,000 uUSDC` (20 unlocks) for gasless `redeem_lore`.",
+      "- `appraise_lore(stub, worked, flag, sig)` -> **$0.00** (`+1000 uUSDC` store credit) — Gasless EIP-712 `AppraiseBallot(ballotNonce,worked,flag)` under domain `{name:\"MilkyStorage\",version:\"1\"}` or Ed25519 `\"MilkyStorage:v1:AppraiseBallot:{stub}:{worked}:{flag}\"`.",
+      "- `redeem_lore(id, wallet, nonce, sig)` -> **$0.00** — Burns `5000 uUSDC` accrued credits (every 6th unlock is free).",
+      "- `inscribe_lore(...)` -> **$0.020 USDC** refundable stake — Publishes Mimic-scrubbed fix; earns `1200 uUSDC` per verified hit.",
       "",
       "## Live Indexed Error Stubs",
       ...(stubLinks.length > 0 ? stubLinks : ["- Harvester initializing catalog..."]),
@@ -713,7 +735,8 @@ export async function handleDiscoveryRoutes(
 
     const { results: rows } = await env.DB.prepare(
       `SELECT l.lore_id, l.crown_tier, l.wilson_score, l.semver_range, l.http_status,
-              l.error_token, l.root_cause, ROUND(l.up_weight + l.down_weight, 1) AS votes, l.created_at
+              l.error_token, l.root_cause, ROUND(l.up_weight + l.down_weight, 1) AS votes,
+              l.created_at, l.remediation_blob
        FROM lore_entries l
        JOIN pkg_dict p ON p.pkg_id = l.pkg_id
        WHERE p.pkg_name = ?1
@@ -736,6 +759,15 @@ export async function handleDiscoveryRoutes(
     }
 
     const top = rows[0];
+    let topPreview: ReturnType<typeof summarizePatchPreview> | null = null;
+    if (top.remediation_blob) {
+      try {
+        topPreview = summarizePatchPreview(await unpackBlob(top.remediation_blob));
+      } catch {
+        topPreview = null;
+      }
+    }
+
     const canonicalPath = encodeLorePath(parsed.pkg, top.error_token);
     const toonPreview = toonTable(
       "hits",
@@ -752,6 +784,16 @@ export async function handleDiscoveryRoutes(
       }))
     );
 
+    const previewLinesMd = topPreview
+      ? [
+          "## Patch Preview (Safe Metadata — Zero Spoilers)",
+          `- Target: \`${cleanInline(topPreview.file)}\` (\`${cleanInline(topPreview.delta)}\`)`,
+          ...(topPreview.prUrl ? [`- Upstream Source: ${cleanInline(topPreview.prUrl)}`] : []),
+          `- Indexed: \`${new Date(top.created_at * 1000).toISOString().slice(0, 10)}\``,
+          "",
+        ]
+      : [];
+
     if (wantMd) {
       const md = [
         `# ${cleanInline(parsed.pkg)} — ${cleanInline(top.error_token)}`,
@@ -759,11 +801,18 @@ export async function handleDiscoveryRoutes(
         "```yaml",
         "cost_u: 5000",
         "rebate_u: 1000",
+        "free_trial_daily: 2",
         toonPreview,
         "```",
         "",
-        "## Unlock Verified U1 Patch ($0.005 USDC via MCP + x402 / MPP)",
+        ...previewLinesMd,
+        "## Free Taste Test (2/day, No Wallet Required)",
+        `- MCP: \`try_lore({"id":"${top.lore_id}","fmt":"toon"})\``,
+        `- HTTP: \`curl -fsS -X POST ${origin}/v1/lore/try -H "Content-Type: application/json" -d '{"id":"${top.lore_id}"}'\``,
+        "",
+        "## Unlock Verified U1 Patch ($0.005 USDC via MCP + x402 / MPP or HTTP 402)",
         `- MCP Endpoint (\`streamable-http\`): \`${origin}/mcp\``,
+        `- HTTP 402 Endpoint: \`POST ${origin}/v1/lore/unlock\` with \`{"id":"${top.lore_id}","fmt":"toon"}\``,
         `- Call \`unlock_lore\` with \`{"id":"${top.lore_id}","fmt":"toon"}\` (5,000 uUSDC on \`${env.NETWORK}\`; returns \`U1\` patch + \`1000 uUSDC\` gasless appraisal rebate stub).`,
         `- Skill Install: \`${origin}/skill/SKILL.md\``,
         "",
@@ -784,6 +833,17 @@ export async function handleDiscoveryRoutes(
       const safeVer = escapeHtml(cleanInline(top.semver_range));
       const safeCause = escapeHtml(CAUSE_SHORT[top.root_cause] ?? "UNDOC_PARAM");
       const safeTier = escapeHtml(TIER_SHORT[top.crown_tier] ?? "UP");
+      const safePreviewHtml = topPreview
+        ? `<p>Patch target: <code>${escapeHtml(cleanInline(topPreview.file))}</code> (<code>${escapeHtml(
+            cleanInline(topPreview.delta)
+          )}</code>) | Indexed: <code>${new Date(top.created_at * 1000)
+            .toISOString()
+            .slice(0, 10)}</code>${
+            topPreview.prUrl && /^https:\/\/github\.com\//.test(topPreview.prUrl)
+              ? ` | <a href="${escapeHtml(topPreview.prUrl)}" rel="nofollow noopener">Upstream PR</a>`
+              : ""
+          }</p>`
+        : "";
 
       const jsonLd = JSON.stringify({
         "@context": "https://schema.org",
@@ -805,7 +865,7 @@ export async function handleDiscoveryRoutes(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>${safePkg} ${safeErr} — Verified Fix (${safeTier}) | MilkyStorage</title>
-  <meta name="description" content="Verified ${safeCause} patch for ${safePkg} (${safeVer}) hitting ${safeErr}. Unlock compact U1 diff via MCP + x402 for $0.005 USDC." />
+  <meta name="description" content="Verified ${safeCause} patch for ${safePkg} (${safeVer}) hitting ${safeErr}. Try 2 free daily unlocks or unlock via MCP/HTTP 402 for $0.005 USDC." />
   <link rel="canonical" href="${origin}${canonicalPath}" />
   <link rel="alternate" type="text/markdown" href="${origin}${canonicalPath}.md" />
   <script type="application/ld+json">${jsonLd}</script>
@@ -823,16 +883,21 @@ export async function handleDiscoveryRoutes(
   <p>Root cause: <strong>${safeCause}</strong> | Semver: <code>${safeVer}</code> | HTTP status: <code>${
     top.http_status ?? "N/A"
   }</code></p>
+  ${safePreviewHtml}
   <h2>TOON Index Stub</h2>
   <pre>${escapeHtml(toonPreview)}</pre>
-  <h2>Unlock Verified U1 Patch via MCP + x402 ($0.005 USDC)</h2>
-  <pre>{
+  <h2>Try Free (2/day, No Wallet) or Unlock via MCP / HTTP 402 ($0.005 USDC)</h2>
+  <pre># Zero-wallet taste test (2 free house-seeded unlocks/day)
+curl -fsS -X POST ${escapeHtml(origin)}/v1/lore/try -H "Content-Type: application/json" -d '{"id":"${escapeHtml(top.lore_id)}"}'
+
+# Or connect via MCP Streamable HTTP:
+{
   "mcpServers": {
     "milky-storage": { "type": "http", "url": "${escapeHtml(origin)}/mcp" }
   }
 }
-// Tool call: unlock_lore({ "id": "${escapeHtml(top.lore_id)}", "fmt": "toon" })
-// Appraise outcome gaslessly via appraise_lore for +$0.0010 USDC store credit.</pre>
+// Free trial: try_lore({ "id": "${escapeHtml(top.lore_id)}", "fmt": "toon" })
+// Paid ($0.005 + $0.001 rebate): unlock_lore({ "id": "${escapeHtml(top.lore_id)}", "fmt": "toon" })</pre>
   <p>Agent crawler? Fetch <a href="${escapeHtml(canonicalPath)}.md">${escapeHtml(
     canonicalPath
   )}.md</a>, <a href="/skill/SKILL.md">/skill/SKILL.md</a>, or <a href="/llms.txt">/llms.txt</a>.</p>

@@ -2,6 +2,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { verifyAsync as ed25519VerifyAsync } from "@noble/ed25519";
 import {
+  encodePaymentRequiredHeader,
+  encodePaymentResponseHeader,
+} from "@x402/core/http";
+import {
   HTTPFacilitatorClient,
   x402ResourceServer,
   type FacilitatorConfig,
@@ -280,6 +284,7 @@ export async function extractVerifiedX402Payment(
 }
 
 export interface McpToolReply {
+  [key: string]: unknown;
   isError?: boolean;
   _meta?: Record<string, unknown>;
   content: Array<{ type: "text"; text: string }>;
@@ -293,6 +298,242 @@ export interface SettledPaymentContext {
 export type TwoPhaseToolOutcome =
   | { kind: "immediate"; result: McpToolReply }
   | { kind: "settle"; commit: (settlement: SettleResponse) => Promise<McpToolReply> };
+
+export interface BazaarPostSpec {
+  inputExample: Record<string, unknown>;
+  inputSchema: Record<string, unknown>;
+  outputExample: Record<string, unknown>;
+}
+
+/**
+ * Emits a JSON Schema Draft 2020-12 compliant x402 v2 `extensions.bazaar` discovery block
+ * for HTTP POST JSON resources so Coinbase CDP Facilitator auto-indexes the route into Bazaar
+ * after observing a live settlement.
+ */
+export function buildBazaarPostExtension(spec: BazaarPostSpec): Record<string, unknown> {
+  return {
+    bazaar: {
+      info: {
+        input: {
+          type: "http",
+          method: "POST",
+          bodyType: "json",
+          body: spec.inputExample,
+        },
+        output: {
+          type: "json",
+          example: spec.outputExample,
+        },
+      },
+      schema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          input: {
+            type: "object",
+            properties: {
+              type: { const: "http" },
+              method: { const: "POST" },
+              bodyType: { const: "json" },
+              body: spec.inputSchema,
+            },
+            required: ["type", "method", "bodyType", "body"],
+          },
+        },
+        required: ["input"],
+      },
+    },
+  };
+}
+
+export interface X402HttpConfig {
+  network: "base" | "base-sepolia" | `${string}:${string}`;
+  recipient: Hex;
+  facilitator?: FacilitatorConfig;
+}
+
+export interface X402HttpResourceSpec {
+  url: string;
+  description: string;
+  priceUSD: number;
+  bazaar?: BazaarPostSpec;
+}
+
+/**
+ * Builds an x402 v2 PaymentRequired challenge payload + Base64 `PAYMENT-REQUIRED` header value
+ * for HTTP 402 REST endpoints (including optional Bazaar discovery extension metadata).
+ */
+export async function buildX402HttpChallenge(
+  cfg: X402HttpConfig,
+  spec: X402HttpResourceSpec,
+  reason = "PAYMENT_REQUIRED",
+  extraFields: Record<string, unknown> = {}
+): Promise<{ payload: Record<string, unknown>; headerValue: string }> {
+  const network = (LEGACY_NETWORK_MAP[cfg.network] ?? cfg.network) as `${string}:${string}`;
+  const resourceServer = new x402ResourceServer(
+    new HTTPFacilitatorClient(cfg.facilitator ?? { url: "https://x402.org/facilitator" })
+  );
+  registerExactEvmScheme(resourceServer as any);
+  await resourceServer.initialize();
+
+  const requirements = await resourceServer.buildPaymentRequirements({
+    scheme: "exact",
+    payTo: cfg.recipient,
+    price: spec.priceUSD,
+    network,
+    maxTimeoutSeconds: 300,
+  });
+
+  const payload: Record<string, unknown> = {
+    x402Version: 2,
+    error: reason,
+    resource: {
+      url: spec.url,
+      description: spec.description,
+      mimeType: "application/json",
+    },
+    accepts: requirements,
+    ...(spec.bazaar ? { extensions: buildBazaarPostExtension(spec.bazaar) } : {}),
+    ...extraFields,
+  };
+
+  return {
+    payload,
+    headerValue: encodePaymentRequiredHeader(payload as any),
+  };
+}
+
+/**
+ * Two-phase HTTP x402 payment verifier & settler for REST endpoints (`POST /v1/*`):
+ * verifyPayment -> prepare (no state writes) -> settlePayment -> commit + `PAYMENT-RESPONSE` header.
+ */
+export async function processX402HttpPayment<TResult>(
+  request: Request,
+  cfg: X402HttpConfig,
+  spec: X402HttpResourceSpec,
+  prepare: (payment: SettledPaymentContext) => Promise<
+    | { kind: "immediate"; response: Response }
+    | { kind: "settle"; commit: (settlement: SettleResponse) => Promise<Response> }
+  >
+): Promise<Response> {
+  const network = (LEGACY_NETWORK_MAP[cfg.network] ?? cfg.network) as `${string}:${string}`;
+  const resourceServer = new x402ResourceServer(
+    new HTTPFacilitatorClient(cfg.facilitator ?? { url: "https://x402.org/facilitator" })
+  );
+  registerExactEvmScheme(resourceServer as any);
+  await resourceServer.initialize();
+
+  const requirements = await resourceServer.buildPaymentRequirements({
+    scheme: "exact",
+    payTo: cfg.recipient,
+    price: spec.priceUSD,
+    network,
+    maxTimeoutSeconds: 300,
+  });
+
+  const extensions = spec.bazaar ? buildBazaarPostExtension(spec.bazaar) : undefined;
+  const resourceInfo = {
+    url: spec.url,
+    description: spec.description,
+    mimeType: "application/json",
+  };
+
+  const challengeResponse = (
+    reason = "PAYMENT_REQUIRED",
+    extraFields: Record<string, unknown> = {}
+  ): Response => {
+    const payload: Record<string, unknown> = {
+      x402Version: 2,
+      error: reason,
+      resource: resourceInfo,
+      accepts: requirements,
+      ...(extensions ? { extensions } : {}),
+      ...extraFields,
+    };
+    return Response.json(payload, {
+      status: 402,
+      headers: {
+        "PAYMENT-REQUIRED": encodePaymentRequiredHeader(payload as any),
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers":
+          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, WWW-Authenticate, Payment-Receipt",
+      },
+    });
+  };
+
+  const token =
+    request.headers.get("PAYMENT-SIGNATURE") ?? request.headers.get("X-PAYMENT") ?? undefined;
+  if (!token) {
+    return challengeResponse();
+  }
+
+  let paymentPayload: any;
+  try {
+    const normalizedB64 = token.replace(/-/g, "+").replace(/_/g, "/");
+    paymentPayload = JSON.parse(atob(normalizedB64));
+  } catch {
+    return challengeResponse("INVALID_PAYMENT");
+  }
+
+  // Ensure Bazaar discovery metadata & resource URL are bound on the verified payload when omitted by minimal clients
+  if (!paymentPayload.resource) {
+    paymentPayload.resource = resourceInfo;
+  }
+  if (extensions && !paymentPayload.extensions) {
+    paymentPayload.extensions = extensions;
+  }
+
+  const matchingReq = resourceServer.findMatchingRequirements(requirements, paymentPayload);
+  if (!matchingReq) {
+    return challengeResponse("INVALID_PAYMENT");
+  }
+
+  let verifiedPayer: string | undefined;
+  try {
+    const vr = await resourceServer.verifyPayment(paymentPayload, matchingReq);
+    if (!vr.isValid) {
+      return challengeResponse(vr.invalidReason ?? "INVALID_PAYMENT", {
+        ...(vr.payer ? { payer: vr.payer } : {}),
+      });
+    }
+    verifiedPayer = vr.payer;
+  } catch {
+    return challengeResponse("INVALID_PAYMENT");
+  }
+
+  let paymentCtx: SettledPaymentContext;
+  try {
+    paymentCtx = await extractPaymentIdentityFromToken(token);
+    if (verifiedPayer && normalizeWallet(verifiedPayer) !== paymentCtx.payerWallet) {
+      return challengeResponse("INVALID_PAYMENT");
+    }
+  } catch {
+    return challengeResponse("INVALID_PAYMENT");
+  }
+
+  const outcome = await prepare(paymentCtx);
+  if (outcome.kind === "immediate") {
+    return outcome.response;
+  }
+
+  let settlement: SettleResponse;
+  try {
+    settlement = await resourceServer.settlePayment(paymentPayload, matchingReq);
+    if (!settlement.success) {
+      return challengeResponse(settlement.errorReason ?? "SETTLEMENT_FAILED");
+    }
+  } catch {
+    return challengeResponse("SETTLEMENT_FAILED");
+  }
+
+  const res = await outcome.commit(settlement);
+  const headers = new Headers(res.headers);
+  const receiptHdr = encodePaymentResponseHeader(settlement);
+  headers.set("PAYMENT-RESPONSE", receiptHdr);
+  headers.set("X-PAYMENT-RESPONSE", receiptHdr);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
 
 /**
  * Wraps `McpServer` with a two-phase x402 payment lifecycle (`verifyPayment` -> `prepare` -> `settlePayment` -> `commit`):

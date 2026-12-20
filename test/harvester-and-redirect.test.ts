@@ -6,6 +6,8 @@ import {
   HARVEST_PAGE_SIZE,
   isErrorTokenGrounded,
   nextHarvestCursor,
+  patchMatchesPathPrefix,
+  truncateErrorToken,
 } from "../src/harvester";
 import worker from "../src/index";
 
@@ -68,13 +70,32 @@ describe("harvester: only sells error tokens a caller could search for, and alwa
     expect(isErrorTokenGrounded("ERR_STREAM_PREMATURE_CLOSE|ERR_INVENTED", evidence)).toBe(false);
     expect(isErrorTokenGrounded("  ", evidence)).toBe(false);
 
-    const genericEvidence = "Error TypeError ValueError ApiError undefined E";
+    const genericEvidence = "Error TypeError ValueError ApiError undefined E HTTP 400 -32602 529 ESC[32m";
     expect(isErrorTokenGrounded("Error", genericEvidence)).toBe(false);
     expect(isErrorTokenGrounded("TypeError", genericEvidence)).toBe(false);
     expect(isErrorTokenGrounded("ValueError", genericEvidence)).toBe(false);
     expect(isErrorTokenGrounded("ApiError", genericEvidence)).toBe(false);
     expect(isErrorTokenGrounded("undefined", genericEvidence)).toBe(false);
     expect(isErrorTokenGrounded("E", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("HTTP 400", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("-32602", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("529", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("ESC[32m", genericEvidence)).toBe(false);
+  });
+
+  it("truncates long error messages on word boundaries and enforces repo path_prefix filters", () => {
+    const longMsg =
+      "Nonce provided for the transaction is lower than the current nonce of the account";
+    const cut = truncateErrorToken(longMsg, 80);
+    expect(cut.length).toBeLessThanOrEqual(80);
+    expect(cut).toBe("Nonce provided for the transaction is lower than the current nonce of the");
+    expect(cut.endsWith("accoun")).toBe(false);
+
+    const cppPatch = "@servers/audio/audio_stream_wav.cpp\n@@ -1,1 +1,1 @@\n-old\n+new";
+    const monoPatch = "@modules/mono/glue/godot_sharp.cs\n@@ -1,1 +1,1 @@\n-old\n+new";
+    expect(patchMatchesPathPrefix(cppPatch, "modules/mono/")).toBe(false);
+    expect(patchMatchesPathPrefix(monoPatch, "modules/mono/")).toBe(true);
+    expect(patchMatchesPathPrefix(cppPatch, null)).toBe(true);
   });
 
   it("stores the scrubbed diff even when the classifier proposes an override", () => {
