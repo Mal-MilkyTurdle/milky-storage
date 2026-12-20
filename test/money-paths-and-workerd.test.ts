@@ -128,9 +128,13 @@ describe("Audit #8, #9, #13: MPP idempotency fail-closed & unified version metad
 
   it("keeps package.json and server.json aligned at 1.2.0", () => {
     const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")) as { version: string };
-    const srv = JSON.parse(fs.readFileSync("server.json", "utf8")) as { version: string };
+    const srv = JSON.parse(fs.readFileSync("server.json", "utf8")) as {
+      version: string;
+      description: string;
+    };
     expect(pkg.version).toBe("1.2.0");
     expect(srv.version).toBe("1.2.0");
+    expect(srv.description.length).toBeLessThanOrEqual(100);
   });
 });
 
