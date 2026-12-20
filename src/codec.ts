@@ -152,3 +152,175 @@ export function expandU1ToGitDiff(compactPatch: string): string {
     })
     .join("\n");
 }
+
+const KNOWN_API_HOSTS: Record<string, string> = {
+  "api.stripe.com": "stripe",
+  "stripe.com": "stripe",
+  "api.openai.com": "openai",
+  "openai.com": "openai",
+  "api.anthropic.com": "@anthropic-ai/sdk",
+  "anthropic.com": "@anthropic-ai/sdk",
+  "generativelanguage.googleapis.com": "@google/genai",
+  "api.resend.com": "resend",
+  "resend.com": "resend",
+  "api.cloudflare.com": "wrangler",
+  "workers.cloudflare.com": "wrangler",
+  "supabase.co": "@supabase/supabase-js",
+};
+
+export function normalizeScoutPkg(rawPkg: string): string {
+  let clean = rawPkg
+    .trim()
+    .toLowerCase()
+    .replace(/^(npm|pypi):/i, "");
+
+  if (clean.startsWith("http://") || clean.startsWith("https://")) {
+    try {
+      clean = new URL(clean).hostname.toLowerCase();
+    } catch {
+      // Keep raw string if URL parsing fails
+    }
+  } else if (
+    !clean.startsWith("@") &&
+    !clean.startsWith("github.com/") &&
+    !clean.startsWith("golang.org/") &&
+    /^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/.test(clean)
+  ) {
+    clean = clean.split("/")[0];
+  }
+
+  if (KNOWN_API_HOSTS[clean]) {
+    return KNOWN_API_HOSTS[clean];
+  }
+  if (clean.endsWith(".supabase.co")) {
+    return "@supabase/supabase-js";
+  }
+  return clean;
+}
+
+export function buildScoutPkgPatterns(cleanPkg: string): {
+  exact: string;
+  stem: string;
+  scopeLike: string;
+  prefixLike: string;
+} {
+  if (cleanPkg === "ai" || cleanPkg.startsWith("@ai-sdk/") || cleanPkg.startsWith("ai-sdk-")) {
+    return {
+      exact: cleanPkg,
+      stem: "ai",
+      scopeLike: "@ai-sdk/%",
+      prefixLike: "ai-sdk-%",
+    };
+  }
+
+  if (
+    cleanPkg === "wrangler" ||
+    cleanPkg === "miniflare" ||
+    cleanPkg.startsWith("@cloudflare/")
+  ) {
+    return {
+      exact: cleanPkg,
+      stem: cleanPkg === "wrangler" ? "miniflare" : "wrangler",
+      scopeLike: "@cloudflare/%",
+      prefixLike: "cloudflare-%",
+    };
+  }
+
+  if (cleanPkg === "godot" || cleanPkg === "godotsharp" || cleanPkg === "godot-dotnet") {
+    return {
+      exact: cleanPkg,
+      stem: "godot-dotnet",
+      scopeLike: "@godot/%",
+      prefixLike: "godot%",
+    };
+  }
+
+  if (cleanPkg === "anthropic" || cleanPkg.startsWith("@anthropic-ai/")) {
+    return {
+      exact: cleanPkg,
+      stem: cleanPkg === "anthropic" ? "@anthropic-ai/sdk" : "anthropic",
+      scopeLike: "@anthropic-ai/%",
+      prefixLike: "anthropic-%",
+    };
+  }
+
+  if (cleanPkg.startsWith("@") && cleanPkg.includes("/")) {
+    const scope = cleanPkg.slice(1, cleanPkg.indexOf("/"));
+    return {
+      exact: cleanPkg,
+      stem: scope,
+      scopeLike: `@${scope}/%`,
+      prefixLike: `${scope}-%`,
+    };
+  }
+
+  const dashIdx = cleanPkg.indexOf("-");
+  const root = dashIdx > 0 ? cleanPkg.slice(0, dashIdx) : cleanPkg;
+  return {
+    exact: cleanPkg,
+    stem: root,
+    scopeLike: `@${root}/%`,
+    prefixLike: `${root}-%`,
+  };
+}
+
+const GENERIC_SUBTOKEN_SKIP = new Set([
+  "error",
+  "typeerror",
+  "syntaxerror",
+  "referenceerror",
+  "rangeerror",
+  "urierror",
+  "evalerror",
+  "aggregateerror",
+  "valueerror",
+  "attributeerror",
+  "keyerror",
+  "indexerror",
+  "runtimeerror",
+  "assertionerror",
+  "exception",
+  "baseexception",
+]);
+
+export function scoreScoutErrorMatch(storedToken: string, rawQuery: string): number {
+  const trimmedQ = rawQuery.trim();
+  if (!trimmedQ) return 1;
+
+  const q = trimmedQ.toLowerCase();
+  const parts = storedToken
+    .toLowerCase()
+    .split("|")
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (parts.length === 0) return 0;
+
+  const extractedTokens = new Set<string>();
+  for (const m of trimmedQ.matchAll(/\b(?:err_[a-z0-9_]{2,}|[a-z0-9_]+(?:error|exception)|ts\d{4,5})\b/gi)) {
+    const tok = m[0].toLowerCase();
+    if (tok.length >= 4 && !GENERIC_SUBTOKEN_SKIP.has(tok)) extractedTokens.add(tok);
+  }
+  for (const m of trimmedQ.matchAll(/\bE[A-Z]{3,12}\b/g)) {
+    const tok = m[0].toLowerCase();
+    if (tok.length >= 4) extractedTokens.add(tok);
+  }
+
+  let best = 0;
+  for (const part of parts) {
+    if (part === q) {
+      best = Math.max(best, 100);
+    } else if (q.length >= 2 && part.includes(q)) {
+      best = Math.max(best, 85);
+    } else if (part.length >= 4 && q.includes(part)) {
+      best = Math.max(best, 80);
+    } else {
+      for (const tok of extractedTokens) {
+        if (part.includes(tok)) {
+          best = Math.max(best, 65);
+        }
+      }
+    }
+  }
+  return best;
+}

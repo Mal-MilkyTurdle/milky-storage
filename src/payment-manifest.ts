@@ -109,7 +109,12 @@ export function buildWellKnownMpp(origin: string, host: string, env: ManifestEnv
               ...(hasStripe ? ["stripe"] : []),
               ...(hasTempoCharge ? ["tempo"] : []),
             ],
-            description: "Purchase 100,000 uUSDC (20 unlocks) via Stripe SPT card/Link or Tempo.",
+            description:
+              hasStripe && hasTempoCharge
+                ? "Purchase 100,000 uUSDC (20 unlocks) via Stripe SPT card/Link or Tempo."
+                : hasStripe
+                  ? "Purchase 100,000 uUSDC (20 unlocks) via Stripe SPT card/Link."
+                  : "Purchase 100,000 uUSDC (20 unlocks) via Tempo MPP charge.",
           },
         ]
       : []),

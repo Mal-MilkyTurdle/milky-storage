@@ -8,7 +8,7 @@ import {
 } from "@x402/core/server";
 import { registerExactEvmScheme } from "@x402/evm/exact/server";
 import { verifyTypedData, type Hex } from "viem";
-import type { z, ZodRawShape } from "zod";
+import { z, type ZodRawShape } from "zod";
 
 type SettleResponse = Awaited<ReturnType<x402ResourceServer["settlePayment"]>>;
 
@@ -221,7 +221,7 @@ function readHeader(headers: unknown, name: string): string | undefined {
   return undefined;
 }
 
-function readPaymentToken(extra: unknown): string | undefined {
+function readPaymentToken(extra: unknown, argPayment?: unknown): string | undefined {
   const ctx = (extra ?? {}) as Record<string, any>;
   const meta = ctx.mcpReq?._meta ?? ctx._meta;
   const headers = ctx.http?.req?.headers ?? ctx.requestInfo?.headers;
@@ -229,7 +229,8 @@ function readPaymentToken(extra: unknown): string | undefined {
   return (
     (typeof metaTok === "string" ? metaTok : undefined) ??
     readHeader(headers, "PAYMENT-SIGNATURE") ??
-    readHeader(headers, "X-PAYMENT")
+    readHeader(headers, "X-PAYMENT") ??
+    (typeof argPayment === "string" && argPayment.trim() ? argPayment.trim() : undefined)
   );
 }
 
@@ -264,11 +265,14 @@ export async function extractPaymentIdentityFromToken(rawToken: string): Promise
 /**
  * Extracts the verified payer wallet and wallet-scoped idempotency reference from an MCP `extra` envelope.
  */
-export async function extractVerifiedX402Payment(extra: unknown): Promise<{
+export async function extractVerifiedX402Payment(
+  extra: unknown,
+  argPayment?: unknown
+): Promise<{
   payerWallet: string;
   paymentRef: string;
 }> {
-  const rawToken = readPaymentToken(extra);
+  const rawToken = readPaymentToken(extra, argPayment);
   if (!rawToken) {
     throw new Error("Missing verified x402 payment envelope in paidTool context");
   }
@@ -333,11 +337,22 @@ export function attachSettledX402(
       extra: unknown
     ) => Promise<TwoPhaseToolOutcome>
   ) {
+    const inputSchemaWithPayment = {
+      ...paramsSchema,
+      payment: z
+        .string()
+        .max(4096)
+        .optional()
+        .describe(
+          "Optional Base64 x402 payment token (for stock MCP clients without native _meta['x402/payment']; generate via `node sign-lore.mjs pay '<challenge_json>'`)."
+        ),
+    };
+
     return mcp.registerTool(
       name,
       {
         description,
-        inputSchema: paramsSchema,
+        inputSchema: inputSchemaWithPayment,
         annotations,
         _meta: {
           "agents-x402/paymentRequired": true,
@@ -345,6 +360,7 @@ export function attachSettledX402(
         },
       },
       (async (args: any, extra: unknown) => {
+        const { payment: argPayment, ...cleanArgs } = (args ?? {}) as Record<string, unknown>;
         await ensureInitialized();
 
         const resourceConfig = {
@@ -382,6 +398,7 @@ export function attachSettledX402(
             error: reason,
             resource: resourceInfo,
             accepts: requirements,
+            hint: "Pass Base64 token via _meta['x402/payment'], PAYMENT-SIGNATURE header, or tool arg 'payment' (sign with: node sign-lore.mjs pay '<this_json>').",
             ...extraFields,
           };
           return {
@@ -391,7 +408,7 @@ export function attachSettledX402(
           };
         };
 
-        const token = readPaymentToken(extra);
+        const token = readPaymentToken(extra, argPayment);
         if (!token || typeof token !== "string") {
           return paymentRequired();
         }
@@ -435,7 +452,7 @@ export function attachSettledX402(
         // Phase 1: Pre-settlement validation & replay target check (no state writes yet!)
         let outcome: TwoPhaseToolOutcome;
         try {
-          outcome = await prepare(args, paymentCtx, extra);
+          outcome = await prepare(cleanArgs as z.infer<z.ZodObject<TShape>>, paymentCtx, extra);
         } catch (err) {
           return {
             isError: true,

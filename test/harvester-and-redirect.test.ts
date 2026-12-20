@@ -62,11 +62,19 @@ describe("harvester: only sells error tokens a caller could search for, and alwa
     expect(isErrorTokenGrounded("wrangler tail --header", evidence)).toBe(true);
   });
 
-  it("rejects invented codes, category names, and empty tokens", () => {
+  it("rejects invented codes, category names, bare generic error classes, and empty tokens", () => {
     expect(isErrorTokenGrounded("ERR_BODY_CONSUMED", evidence)).toBe(false);
     expect(isErrorTokenGrounded("UNDOCUMENTED_PARAM", evidence)).toBe(false);
     expect(isErrorTokenGrounded("ERR_STREAM_PREMATURE_CLOSE|ERR_INVENTED", evidence)).toBe(false);
     expect(isErrorTokenGrounded("  ", evidence)).toBe(false);
+
+    const genericEvidence = "Error TypeError ValueError ApiError undefined E";
+    expect(isErrorTokenGrounded("Error", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("TypeError", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("ValueError", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("ApiError", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("undefined", genericEvidence)).toBe(false);
+    expect(isErrorTokenGrounded("E", genericEvidence)).toBe(false);
   });
 
   it("stores the scrubbed diff even when the classifier proposes an override", () => {

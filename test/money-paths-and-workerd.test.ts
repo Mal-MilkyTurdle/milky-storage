@@ -19,6 +19,7 @@ import {
 } from "../src/auth";
 import { runDailyRoyaltySweep, type CronEnv } from "../src/cron";
 import { extractMppCallerMeta } from "../src/mpp";
+import { SIGN_LORE_MJS } from "../src/sign-lore-script";
 
 const TEST_VAULT = "0x54990501ac52a35aCD598107C2b052A21d5e35B3";
 const TEST_HMAC_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -993,5 +994,112 @@ describe("Real workerd integration: paid flows, concurrency races, replay guards
     const caplessAllowed = await callMcpTool("peek_pod", { id: podId, fmt: "json" });
     expect(caplessAllowed.isError).toBe(false);
     expect(caplessAllowed.json.pod.public_bounty).toBe(true);
+  });
+
+  it("supports stock-MCP `payment` arg via standalone sign-lore.mjs AND high-recall scout_lore matching", async () => {
+    const author = privateKeyToAccount(generatePrivateKey());
+    const buyerPk = generatePrivateKey();
+    const buyer = privateKeyToAccount(buyerPk);
+
+    // Seed an entry under `@ai-sdk/mcp` with st=null and an entry under `stripe`
+    const mcpInscribeArgs = {
+      pkg: "@ai-sdk/mcp",
+      ver: ">=1.0.0",
+      err: "AI_NoSuchToolError",
+      st: null,
+      cause: "SEMVER_REG",
+      fix: { k: "patch" as const, diff: SAMPLE_U1_DIFF, glob: "src/client.ts" },
+      fmt: "json" as const,
+    };
+    const mcpInsTok = await buildX402Token("inscribe_lore", mcpInscribeArgs, author.address, nextNonce());
+    const mcpIns = await callMcpTool("inscribe_lore", mcpInscribeArgs, mcpInsTok);
+    expect(mcpIns.isError).toBe(false);
+    const mcpLoreId: string = mcpIns.json.id;
+
+    const stripeInscribeArgs = {
+      pkg: "stripe",
+      ver: "17.x",
+      err: "err_stale_api_version",
+      st: 400,
+      cause: "UNDOC_PARAM",
+      fix: { k: "patch" as const, diff: SAMPLE_U1_DIFF, glob: "src/client.ts" },
+      fmt: "json" as const,
+    };
+    const stripeInsTok = await buildX402Token(
+      "inscribe_lore",
+      stripeInscribeArgs,
+      author.address,
+      nextNonce()
+    );
+    expect((await callMcpTool("inscribe_lore", stripeInscribeArgs, stripeInsTok)).isError).toBe(false);
+
+    // 1. High-recall scout_lore: sibling package (`ai` -> `@ai-sdk/mcp`) + null status tolerance (`st: 400`)
+    const siblingScout = await callMcpTool("scout_lore", {
+      pkg: "ai",
+      err: "AI_NoSuchToolError",
+      st: 400,
+      fmt: "json",
+    });
+    expect(siblingScout.isError).toBe(false);
+    expect(siblingScout.json.hits.some((h: any) => h.id === mcpLoreId)).toBe(true);
+
+    // 2. High-recall scout_lore: API hostname (`api.stripe.com` -> `stripe`) + reverse error containment
+    const hostScout = await callMcpTool("scout_lore", {
+      pkg: "api.stripe.com",
+      err: "Runtime error: err_stale_api_version occurred in request",
+      fmt: "json",
+    });
+    expect(hostScout.isError).toBe(false);
+    expect(hostScout.json.hits.some((h: any) => h.err === "err_stale_api_version")).toBe(true);
+
+    // 3. Stock-MCP `payment` arg flow without `_meta['x402/payment']` or HTTP headers
+    const unpaidChallenge = await callMcpTool("unlock_lore", { id: mcpLoreId, fmt: "toon" });
+    expect(unpaidChallenge.isError).toBe(true);
+    expect(unpaidChallenge.json.error).toBe("PAYMENT_REQUIRED");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "milky-stock-mcp-"));
+    const tmpScript = path.join(tmpDir, "sign-lore.mjs");
+    fs.writeFileSync(tmpScript, SIGN_LORE_MJS, "utf8");
+    try {
+      const signEnv = { ...process.env, X402_PRIVATE_KEY: buyerPk, SOLANA_PRIVATE_KEY: "" };
+      const payOut = JSON.parse(
+        execFileSync(process.execPath, [tmpScript, "pay", unpaidChallenge.text], {
+          env: signEnv,
+          encoding: "utf8",
+        })
+      );
+
+      // Call unlock_lore with ONLY the `payment` tool argument (no _meta!)
+      const paidUnlock = await callMcpTool("unlock_lore", {
+        id: mcpLoreId,
+        payment: payOut.payment,
+        fmt: "toon",
+      });
+      expect(paidUnlock.isError).toBe(false);
+      expect(paidUnlock.text).toContain("patch:\n@src/client.ts");
+      const stubMatch = paidUnlock.text.match(/^stub\{[^}]+\}:\n\s{2}([^,]+),/m);
+      expect(stubMatch).not.toBeNull();
+      const stubId = stubMatch![1];
+
+      // Appraise via standalone sign-lore.mjs -> +1000 uUSDC store credit
+      const appraiseOut = JSON.parse(
+        execFileSync(process.execPath, [tmpScript, "appraise", stubId, "true", "none"], {
+          env: signEnv,
+          encoding: "utf8",
+        })
+      );
+      const appraiseRes = await callMcpTool("appraise_lore", {
+        stub: stubId,
+        worked: true,
+        flag: "none",
+        sig: appraiseOut.sig,
+        fmt: "json",
+      });
+      expect(appraiseRes.isError).toBe(false);
+      expect(appraiseRes.json.add_u).toBe(1000);
+      expect(appraiseRes.json.tab.cred_u).toBeGreaterThanOrEqual(1000);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

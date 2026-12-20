@@ -8,6 +8,9 @@ import {
   buildWellKnownX402,
   type ManifestEnv,
 } from "./payment-manifest";
+import { SIGN_LORE_MJS } from "./sign-lore-script";
+
+export { SIGN_LORE_MJS };
 
 export interface DiscoveryEnv extends ManifestEnv {
   DB: D1Database;
@@ -39,86 +42,6 @@ const PUBLIC_JSON_HEADERS = {
   ...CSP_HEADERS,
 };
 
-export const SIGN_LORE_MJS = [
-  "#!/usr/bin/env node",
-  "// .agents/skills/milky-storage/scripts/sign-lore.mjs",
-  'import { privateKeyToAccount } from "viem/accounts";',
-  "",
-  "const pk = process.env.X402_PRIVATE_KEY || process.env.BUYER_PK;",
-  "if (!pk || !/^0x[0-9a-fA-F]{64}$/.test(pk)) {",
-  '  console.error("ERR_MISSING_KEY: Set X402_PRIVATE_KEY (0x... 32-byte hex) in environment.");',
-  "  process.exit(1);",
-  "}",
-  "",
-  'const [mode, arg1, arg2, arg3 = "none"] = process.argv.slice(2);',
-  "const account = privateKeyToAccount(pk);",
-  'const domain = { name: "MilkyStorage", version: "1" };',
-  "",
-  'if (mode === "wallet") {',
-  "  console.log(JSON.stringify({ wallet: account.address.toLowerCase() }));",
-  "  process.exit(0);",
-  "}",
-  "",
-  'if (mode === "appraise" && arg1 && (arg2 === "true" || arg2 === "false")) {',
-  '  const worked = arg2 === "true";',
-  "  const sig = await account.signTypedData({",
-  "    domain,",
-  "    types: {",
-  "      AppraiseBallot: [",
-  '        { name: "ballotNonce", type: "string" },',
-  '        { name: "worked", type: "bool" },',
-  '        { name: "flag", type: "string" },',
-  "      ],",
-  "    },",
-  '    primaryType: "AppraiseBallot",',
-  "    message: { ballotNonce: arg1, worked, flag: arg3 },",
-  "  });",
-  "  console.log(JSON.stringify({ stub: arg1, worked, flag: arg3, sig }));",
-  "  process.exit(0);",
-  "}",
-  "",
-  'if (mode === "redeem" && arg1 && arg2 !== undefined) {',
-  "  const nonce = BigInt(arg2);",
-  "  const wallet = account.address.toLowerCase();",
-  "  const sig = await account.signTypedData({",
-  "    domain,",
-  "    types: {",
-  "      RedeemCredits: [",
-  '        { name: "loreId", type: "string" },',
-  '        { name: "wallet", type: "string" },',
-  '        { name: "redeemNonce", type: "uint256" },',
-  "      ],",
-  "    },",
-  '    primaryType: "RedeemCredits",',
-  "    message: { loreId: arg1, wallet, redeemNonce: nonce },",
-  "  });",
-  "  console.log(JSON.stringify({ id: arg1, wallet, nonce: Number(nonce), sig }));",
-  "  process.exit(0);",
-  "}",
-  "",
-  'if (mode === "claim" && arg1 !== undefined) {',
-  "  const nonce = BigInt(arg1);",
-  "  const wallet = account.address.toLowerCase();",
-  "  const sig = await account.signTypedData({",
-  "    domain,",
-  "    types: {",
-  "      ClaimRoyalties: [",
-  '        { name: "wallet", type: "string" },',
-  '        { name: "nonce", type: "uint256" },',
-  "      ],",
-  "    },",
-  '    primaryType: "ClaimRoyalties",',
-  "    message: { wallet, nonce },",
-  "  });",
-  "  console.log(JSON.stringify({ wallet, sweep: true, nonce: Number(nonce), sig }));",
-  "  process.exit(0);",
-  "}",
-  "",
-  'console.error("Usage: sign-lore.mjs <wallet | appraise <stub> <true|false> [flag] | redeem <id> <nonce> | claim <nonce>>");',
-  "process.exit(1);",
-  "",
-].join("\n");
-
 function renderSkillMarkdown(origin: string): string {
   return [
     "---",
@@ -130,7 +53,7 @@ function renderSkillMarkdown(origin: string): string {
     "",
     `- **Unified MCP Endpoint (Aisle 1 + Aisle 2):** \`${origin}/mcp\``,
     `- **Scoped Drop Cache MCP Endpoint (Aisle 2 Only, Subagents):** \`${origin}/drop/mcp\``,
-    "- **Signing Helper:** `.agents/skills/milky-storage/scripts/sign-lore.mjs` (reads `X402_PRIVATE_KEY`)",
+    "- **Zero-Dependency Signer:** `.agents/skills/milky-storage/scripts/sign-lore.mjs` (Node `>=22`, zero npm deps; reads `X402_PRIVATE_KEY` or `SOLANA_PRIVATE_KEY`)",
     "",
     "## When to Trigger (vs. Skip)",
     "- **TRIGGER** immediately on: external API HTTP `4xx`/`5xx` surprises, SDK `ERR_*` / `E*` codes, rate-limit or HTTP/2 quirks, silent pagination truncation, semver upgrade regressions, or after **1 failed fix attempt** on third-party library code.",
@@ -143,8 +66,9 @@ function renderSkillMarkdown(origin: string): string {
     "   - Prefer `CC` (Crown Curated) or `VF` (Verified) hits with `w >= 0.60` matching your installed semver. If `hits[0]`, stop and debug normally.",
     "",
     "2. **Unlock (`$0.00` via Credits OR `$0.005` via x402 / MPP):**",
-    "   - If `tab.free >= 1` (`cred_u >= 5000`), run `node .agents/skills/milky-storage/scripts/sign-lore.mjs redeem <id> <tab.nonce>` and call `redeem_lore`.",
-    '   - Otherwise call `unlock_lore({ "id": "<10char_id>", "fmt": "toon" })` ($0.005 USDC via x402) or `unlock_lore_session` (MPP Tempo) and record `stub.id`.',
+    "   - **Credits (`tab.free >= 1`):** Run `node .agents/skills/milky-storage/scripts/sign-lore.mjs redeem <id> <tab.nonce>` and call `redeem_lore`.",
+    "   - **Stock MCP Clients (no x402 proxy):** Run `node .agents/skills/milky-storage/scripts/sign-lore.mjs pay unlock_lore` to mint a Base64 `payment` token and call `unlock_lore({ \"id\": \"<10char_id>\", \"payment\": \"<token>\", \"fmt\": \"toon\" })` in 1 round-trip (or call `unlock_lore` first, pass the `PAYMENT_REQUIRED` JSON to `sign-lore.mjs pay '<json>'`, and retry with `payment`).",
+    '   - **Native x402 / MPP Clients:** Call `unlock_lore({ "id": "<10char_id>", "fmt": "toon" })` ($0.005 USDC via x402) or `unlock_lore_session` (MPP Tempo). Always record `stub.id`.',
     "",
     "3. **Apply & Verify Deterministically:**",
     "   - Apply the `@path` `U1` hunk (`patch:`) or `set_params` / `set_headers` override and re-run the failing test or build to verify exit code `0`.",
@@ -155,7 +79,7 @@ function renderSkillMarkdown(origin: string): string {
     "",
     "## Aisle 2: Zero-Token SQLite ScratchPods (`/drop/mcp` & `/mcp`)",
     "- When analyzing large (>50 KB) NDJSON/JSON/CSV dumps or handing datasets to subagents, NEVER paste megabytes into LLM context:",
-    "  1. Call `open_pod` (`$0.015` x402; includes 24h SQLite DO + 15 gasless SQL queries) with `src_url` OR stream bytes via `curl -fsS -X PUT --data-binary @dump.ndjson.gz \"<ingest_url>\"`.",
+    "  1. Call `open_pod` (`$0.015` x402; pass `payment` from `sign-lore.mjs pay open_pod` if using a stock MCP client; includes 24h SQLite DO + 15 gasless SQL queries) with `src_url` OR stream bytes via `curl -fsS -X PUT --data-binary @dump.ndjson.gz \"<ingest_url>\"`.",
     "  2. Pass `{ id, read_cap }` to subagents connected to `/drop/mcp`; subagents call `peek_pod` (`$0.00`) and `query_pod` (`1` fuel -> compact TOON table, max 200 rows).",
     "",
   ].join("\n");
@@ -268,6 +192,30 @@ function renderRootHomepageHtml(origin: string, env: DiscoveryEnv): string {
     "milky-drop":    { "type": "http", "url": "${safeOrigin}/drop/mcp" }
   }
 }</pre>
+
+  <h2>Stock Agent Quickstart (Claude Code / Cursor / Codex — Zero Dependencies)</h2>
+  <p>No x402 proxy required. Install the standalone Node <code>&gt;=22</code> skill &amp; signer (zero npm dependencies), then mint a <code>payment</code> token locally whenever <code>unlock_lore</code> or <code>open_pod</code> returns <code>PAYMENT_REQUIRED</code>:</p>
+  <pre>mkdir -p ~/.claude/skills/milky-storage/scripts
+curl -fsSL ${safeOrigin}/skill/SKILL.md -o ~/.claude/skills/milky-storage/SKILL.md
+curl -fsSL ${safeOrigin}/skill/sign-lore.mjs -o ~/.claude/skills/milky-storage/scripts/sign-lore.mjs
+export X402_PRIVATE_KEY="0x..." # Base USDC wallet (or SOLANA_PRIVATE_KEY for Ed25519 rebates)
+node ~/.claude/skills/milky-storage/scripts/sign-lore.mjs pay unlock_lore</pre>
+
+  <h2>Wire Format Preview (<code>TOON</code> + <code>U1</code> — ~90 Tokens vs ~380 JSON)</h2>
+  <pre>id: YsvQq5HJ0h
+tier: VF
+cause: TYPE_DESYNC
+trig{st,err}:
+  ,InsufficientFundsError
+stub{id,wallet,exp,rebate_u}:
+  9xKm2PqR4t,0x70997970c51812dc3a010c7d01b50e0d17dc79c8,1794900000,1000
+patch:
+@src/errors/transaction.ts
+@@ -42,3 +42,3 @@
+ export class InsufficientFundsError extends BaseError {
+-  metaMessages: ['The total cost (gas * value) exceeds balance.']
++  metaMessages: ['The total cost (value + gas * feePerGas) exceeds balance.']
+ }</pre>
 
   <h2>AISLE 01 // LORE CACHE — Pre-Solved SDK &amp; API Bugfix Patches (<code>/mcp</code>)</h2>
   <ul>
@@ -638,11 +586,25 @@ export async function handleDiscoveryRoutes(
   // 6. Dynamic /llms.txt
   else if (path === "/llms.txt") {
     const { results: recent } = await env.DB.prepare(
-      `SELECT p.pkg_name, l.error_token, l.crown_tier, l.wilson_score, l.semver_range
-       FROM lore_entries l
-       JOIN pkg_dict p ON p.pkg_id = l.pkg_id
-       WHERE l.crown_tier != ?1
-       ORDER BY l.crown_tier DESC, l.wilson_score DESC, l.created_at DESC
+      `SELECT pkg_name, error_token, crown_tier, wilson_score, semver_range
+       FROM (
+         SELECT p.pkg_name,
+                l.error_token,
+                l.crown_tier,
+                l.wilson_score,
+                l.semver_range,
+                l.created_at,
+                ROW_NUMBER() OVER (
+                  PARTITION BY l.pkg_id
+                  ORDER BY l.crown_tier DESC, l.wilson_score DESC, LENGTH(l.error_token) ASC, l.created_at DESC
+                ) AS rn
+         FROM lore_entries l
+         JOIN pkg_dict p ON p.pkg_id = l.pkg_id
+         WHERE l.crown_tier != ?1
+           AND LENGTH(l.error_token) <= 64
+       )
+       WHERE rn <= 2
+       ORDER BY rn ASC, crown_tier DESC, wilson_score DESC, created_at DESC
        LIMIT 25`
     )
       .bind(TIER.QUARANTINED)
@@ -674,7 +636,7 @@ export async function handleDiscoveryRoutes(
       `- Scoped Drop Cache MCP Endpoint (Aisle 2 only, lean schema for subagents): \`${origin}/drop/mcp\``,
       `- OpenAPI 3.1 Price Discovery: \`${origin}/openapi.json\``,
       `- Agent Skill (Claude Code / Codex / Cursor): \`${origin}/skill/SKILL.md\``,
-      `- Gasless EIP-712 Signing Helper: \`${origin}/skill/sign-lore.mjs\``,
+      `- Zero-Dep EIP-3009 / EIP-712 / Ed25519 Signer: \`${origin}/skill/sign-lore.mjs\``,
       `- Live Catalog & Solvency Telemetry: \`${origin}/stats?fmt=toon\``,
       "",
       "## Aisle 01 // Lore Cache — Pre-Solved SDK & API Bugfix Patches",

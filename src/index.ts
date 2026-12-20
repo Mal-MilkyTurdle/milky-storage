@@ -14,13 +14,16 @@ import {
   verifyRedeemSignature,
 } from "./auth";
 import {
+  buildScoutPkgPatterns,
   CAUSE_SHORT,
   CAUSE_TO_CODE,
   expandU1ToGitDiff,
   FLAG_CODE,
   genShortId,
+  normalizeScoutPkg,
   packBlob,
   resolvePkgId,
+  scoreScoutErrorMatch,
   SHORT_ID_RE,
   STAKE,
   TIER,
@@ -757,7 +760,8 @@ async function buildLoreMcpServer(env: Env, origin: string): Promise<McpServer> 
     { readOnlyHint: true, idempotentHint: true },
     async (args) => {
       const errTok = (args.err ?? "").trim();
-      const pkgId = await resolvePkgId(env.DB, args.pkg, false);
+      const cleanPkg = normalizeScoutPkg(args.pkg);
+      const patterns = buildScoutPkgPatterns(cleanPkg);
 
       let tab: { rebate_credits_uusdc: number; redeem_nonce: number } | null = null;
       if (args.wallet) {
@@ -769,38 +773,29 @@ async function buildLoreMcpServer(env: Env, origin: string): Promise<McpServer> 
           .first<{ rebate_credits_uusdc: number; redeem_nonce: number }>();
       }
 
-      if (pkgId === null) {
-        const emptyToon = [
-          "cost_u: 5000",
-          "rebate_u: 1000",
-          ...(tab
-            ? [
-                toonStruct("tab", {
-                  cred_u: tab.rebate_credits_uusdc,
-                  free: Math.floor(tab.rebate_credits_uusdc / 5000),
-                  nonce: tab.redeem_nonce,
-                }),
-              ]
-            : []),
-          "hits[0]{id,tier,w,ver,st,err,cause,votes}:",
-        ].join("\n");
-        return reply(args.fmt, emptyToon, { cost_u: 5000, rebate_u: 1000, tab, hits: [] });
-      }
-
       const { results } = await env.DB.prepare(
-        `SELECT lore_id, crown_tier, wilson_score, semver_range, http_status, error_token, root_cause,
-                ROUND(up_weight + down_weight, 1) AS votes
-         FROM lore_entries
-         WHERE pkg_id = ?1
-           AND crown_tier != ?2
-           AND (?3 = '' OR LOWER(error_token) LIKE '%' || LOWER(?3) || '%')
-           AND (?4 IS NULL OR http_status = ?4)
-         ORDER BY crown_tier DESC, wilson_score DESC
-         LIMIT 10`
+        `SELECT l.lore_id, p.pkg_name, l.crown_tier, l.wilson_score, l.semver_range,
+                l.http_status, l.error_token, l.root_cause,
+                ROUND(l.up_weight + l.down_weight, 1) AS votes
+         FROM lore_entries l
+         JOIN pkg_dict p ON p.pkg_id = l.pkg_id
+         WHERE l.crown_tier != ?1
+           AND (p.pkg_name = ?2 OR p.pkg_name = ?3 OR p.pkg_name LIKE ?4 OR p.pkg_name LIKE ?5)
+         ORDER BY (CASE WHEN p.pkg_name = ?2 THEN 1 ELSE 0 END) DESC,
+                  l.crown_tier DESC,
+                  l.wilson_score DESC
+         LIMIT 150`
       )
-        .bind(pkgId, TIER.QUARANTINED, errTok, args.st ?? null)
+        .bind(
+          TIER.QUARANTINED,
+          patterns.exact,
+          patterns.stem,
+          patterns.scopeLike,
+          patterns.prefixLike
+        )
         .all<{
           lore_id: string;
+          pkg_name: string;
           crown_tier: number;
           wilson_score: number;
           semver_range: string;
@@ -810,7 +805,42 @@ async function buildLoreMcpServer(env: Env, origin: string): Promise<McpServer> 
           votes: number;
         }>();
 
-      const rows = (results ?? []).map((r) => ({
+      const rawRows = results ?? [];
+      const scored: Array<{ row: (typeof rawRows)[number]; score: number }> = [];
+
+      if (errTok === "") {
+        const exactRows = rawRows.filter(
+          (r) =>
+            r.pkg_name === patterns.exact && (args.st == null || r.http_status === args.st)
+        );
+        const pool =
+          exactRows.length > 0
+            ? exactRows
+            : rawRows.filter((r) => args.st == null || r.http_status === args.st);
+        for (const r of pool) {
+          scored.push({ row: r, score: r.pkg_name === patterns.exact ? 20 : 0 });
+        }
+      } else {
+        for (const r of rawRows) {
+          const errScore = scoreScoutErrorMatch(r.error_token, errTok);
+          if (errScore <= 0) continue;
+          if (args.st != null && r.http_status != null && r.http_status !== args.st) {
+            continue;
+          }
+          const pkgBonus = r.pkg_name === patterns.exact ? 20 : 0;
+          const stBonus = args.st != null && r.http_status === args.st ? 10 : 0;
+          scored.push({ row: r, score: errScore + pkgBonus + stBonus });
+        }
+      }
+
+      scored.sort(
+        (a, b) =>
+          b.row.crown_tier - a.row.crown_tier ||
+          b.score - a.score ||
+          b.row.wilson_score - a.row.wilson_score
+      );
+
+      const rows = scored.slice(0, 10).map(({ row: r }) => ({
         id: r.lore_id,
         tier: TIER_SHORT[r.crown_tier] ?? "UP",
         w: Number(r.wilson_score.toFixed(2)),

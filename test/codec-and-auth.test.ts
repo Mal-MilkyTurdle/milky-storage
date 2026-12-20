@@ -1,6 +1,11 @@
 // test/codec-and-auth.test.ts
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { getPublicKeyAsync, signAsync } from "@noble/ed25519";
 import { describe, expect, it } from "vitest";
+import { verifyTypedData } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   APPRAISE_EIP712_TYPES,
@@ -14,15 +19,19 @@ import {
   verifyRedeemSignature,
 } from "../src/auth";
 import {
+  buildScoutPkgPatterns,
   expandU1ToGitDiff,
   genShortId,
+  normalizeScoutPkg,
   packBlob,
+  scoreScoutErrorMatch,
   SHORT_ID_RE,
   toonStruct,
   toonTable,
   unpackBlob,
   type CompactLoreBlob,
 } from "../src/codec";
+import { SIGN_LORE_MJS } from "../src/sign-lore-script";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -270,5 +279,272 @@ describe("auth: MilkyStorage EIP-712, Ed25519 & x402 envelope verification", () 
     expect(res.paymentRef).toBe(
       "0x70997970c51812dc3a010c7d01b50e0d17dc79c8:0x111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000"
     );
+  });
+});
+
+describe("sign-lore.mjs: zero-dependency standalone EVM EIP-712/EIP-3009 & Solana Ed25519 signer", () => {
+  it("keeps .agents, .claude, and src/sign-lore-script.ts byte-identical with zero external imports", () => {
+    const agentsScript = fs.readFileSync(
+      ".agents/skills/milky-storage/scripts/sign-lore.mjs",
+      "utf8"
+    );
+    const claudeScript = fs.readFileSync(
+      ".claude/skills/milky-storage/scripts/sign-lore.mjs",
+      "utf8"
+    );
+    expect(agentsScript).toBe(SIGN_LORE_MJS);
+    expect(claudeScript).toBe(SIGN_LORE_MJS);
+    expect(agentsScript).not.toMatch(/from\s+["'](?!node:)|require\s*\(\s*["'](?!node:)/);
+  });
+
+  it("runs outside node_modules for EVM (wallet, appraise, redeem, claim, pay) & Solana Ed25519", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "milky-sign-lore-"));
+    const tmpScript = path.join(tmpDir, "sign-lore.mjs");
+    fs.writeFileSync(tmpScript, SIGN_LORE_MJS, "utf8");
+
+    try {
+      const evmPk = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+      const evmAcct = privateKeyToAccount(evmPk);
+      const evmEnv = { ...process.env, X402_PRIVATE_KEY: evmPk, SOLANA_PRIVATE_KEY: "" };
+
+      const wOut = JSON.parse(
+        execFileSync(process.execPath, [tmpScript, "wallet"], { env: evmEnv, encoding: "utf8" })
+      );
+      expect(wOut.wallet).toBe(evmAcct.address.toLowerCase());
+
+      const aOut = JSON.parse(
+        execFileSync(process.execPath, [tmpScript, "appraise", "StUb123456", "true", "none"], {
+          env: evmEnv,
+          encoding: "utf8",
+        })
+      );
+      expect(
+        await verifyAppraiseSignature({
+          wallet: evmAcct.address,
+          ballotNonce: "StUb123456",
+          worked: true,
+          flag: "none",
+          signature: aOut.sig,
+        })
+      ).toBe(true);
+
+      const rOut = JSON.parse(
+        execFileSync(process.execPath, [tmpScript, "redeem", "LoRe123456", "4"], {
+          env: evmEnv,
+          encoding: "utf8",
+        })
+      );
+      expect(
+        await verifyRedeemSignature({
+          wallet: evmAcct.address,
+          loreId: "LoRe123456",
+          redeemNonce: 4,
+          signature: rOut.sig,
+        })
+      ).toBe(true);
+
+      const cOut = JSON.parse(
+        execFileSync(process.execPath, [tmpScript, "claim", "7"], {
+          env: evmEnv,
+          encoding: "utf8",
+        })
+      );
+      expect(
+        await verifyClaimSignature({
+          wallet: evmAcct.address,
+          nonce: 7,
+          signature: cOut.sig,
+        })
+      ).toBe(true);
+
+      const presetPay = JSON.parse(
+        execFileSync(process.execPath, [tmpScript, "pay", "unlock_lore"], {
+          env: evmEnv,
+          encoding: "utf8",
+        })
+      );
+      const presetEnv = JSON.parse(Buffer.from(presetPay.payment, "base64").toString("utf8"));
+      expect(presetEnv.accepted.network).toBe("eip155:8453");
+      expect(presetEnv.accepted.amount).toBe("5000");
+      expect(
+        await verifyTypedData({
+          address: evmAcct.address,
+          domain: {
+            name: "USD Coin",
+            version: "2",
+            chainId: 8453,
+            verifyingContract: presetEnv.accepted.asset,
+          },
+          types: {
+            TransferWithAuthorization: [
+              { name: "from", type: "address" },
+              { name: "to", type: "address" },
+              { name: "value", type: "uint256" },
+              { name: "validAfter", type: "uint256" },
+              { name: "validBefore", type: "uint256" },
+              { name: "nonce", type: "bytes32" },
+            ],
+          },
+          primaryType: "TransferWithAuthorization",
+          message: {
+            from: presetEnv.payload.authorization.from,
+            to: presetEnv.payload.authorization.to,
+            value: BigInt(presetEnv.payload.authorization.value),
+            validAfter: BigInt(presetEnv.payload.authorization.validAfter),
+            validBefore: BigInt(presetEnv.payload.authorization.validBefore),
+            nonce: presetEnv.payload.authorization.nonce,
+          },
+          signature: presetEnv.payload.signature,
+        })
+      ).toBe(true);
+
+      const sepoliaChallenge = JSON.stringify({
+        x402Version: 2,
+        error: "PAYMENT_REQUIRED",
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:84532",
+            amount: "15000",
+            asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+            payTo: "0x54990501ac52a35aCD598107C2b052A21d5e35B3",
+            maxTimeoutSeconds: 300,
+            extra: { name: "USDC", version: "2" },
+          },
+        ],
+      });
+      const challPay = JSON.parse(
+        execFileSync(process.execPath, [tmpScript, "pay", sepoliaChallenge], {
+          env: evmEnv,
+          encoding: "utf8",
+        })
+      );
+      const challEnv = JSON.parse(Buffer.from(challPay.payment, "base64").toString("utf8"));
+      expect(
+        await verifyTypedData({
+          address: evmAcct.address,
+          domain: {
+            name: "USDC",
+            version: "2",
+            chainId: 84532,
+            verifyingContract: challEnv.accepted.asset,
+          },
+          types: {
+            TransferWithAuthorization: [
+              { name: "from", type: "address" },
+              { name: "to", type: "address" },
+              { name: "value", type: "uint256" },
+              { name: "validAfter", type: "uint256" },
+              { name: "validBefore", type: "uint256" },
+              { name: "nonce", type: "bytes32" },
+            ],
+          },
+          primaryType: "TransferWithAuthorization",
+          message: {
+            from: challEnv.payload.authorization.from,
+            to: challEnv.payload.authorization.to,
+            value: BigInt(challEnv.payload.authorization.value),
+            validAfter: BigInt(challEnv.payload.authorization.validAfter),
+            validBefore: BigInt(challEnv.payload.authorization.validBefore),
+            nonce: challEnv.payload.authorization.nonce,
+          },
+          signature: challEnv.payload.signature,
+        })
+      ).toBe(true);
+
+      // Solana Ed25519: Base58 64-byte keypair & JSON [..] array
+      const solPriv = crypto.getRandomValues(new Uint8Array(32));
+      const solPub = await getPublicKeyAsync(solPriv);
+      const solPair64 = new Uint8Array(64);
+      solPair64.set(solPriv, 0);
+      solPair64.set(solPub, 32);
+      const expectedSolWallet = encodeBase58(solPub);
+
+      const solBase58Env = {
+        ...process.env,
+        X402_PRIVATE_KEY: "",
+        BUYER_PK: "",
+        SOLANA_PRIVATE_KEY: encodeBase58(solPair64),
+      };
+      const solJsonEnv = {
+        ...process.env,
+        X402_PRIVATE_KEY: JSON.stringify(Array.from(solPair64)),
+        BUYER_PK: "",
+        SOLANA_PRIVATE_KEY: "",
+      };
+
+      for (const sEnv of [solBase58Env, solJsonEnv]) {
+        const sw = JSON.parse(
+          execFileSync(process.execPath, [tmpScript, "wallet"], { env: sEnv, encoding: "utf8" })
+        );
+        expect(sw.wallet).toBe(expectedSolWallet);
+
+        const sa = JSON.parse(
+          execFileSync(process.execPath, [tmpScript, "appraise", "9aBcDeFgHi", "true", "none"], {
+            env: sEnv,
+            encoding: "utf8",
+          })
+        );
+        expect(
+          await verifyAppraiseSignature({
+            wallet: expectedSolWallet,
+            ballotNonce: "9aBcDeFgHi",
+            worked: true,
+            flag: "none",
+            signature: sa.sig,
+          })
+        ).toBe(true);
+
+        const sr = JSON.parse(
+          execFileSync(process.execPath, [tmpScript, "redeem", "LoRe987654", "0"], {
+            env: sEnv,
+            encoding: "utf8",
+          })
+        );
+        expect(
+          await verifyRedeemSignature({
+            wallet: expectedSolWallet,
+            loreId: "LoRe987654",
+            redeemNonce: 0,
+            signature: sr.sig,
+          })
+        ).toBe(true);
+
+        const sc = JSON.parse(
+          execFileSync(process.execPath, [tmpScript, "claim", "3"], {
+            env: sEnv,
+            encoding: "utf8",
+          })
+        );
+        expect(
+          await verifyClaimSignature({
+            wallet: expectedSolWallet,
+            nonce: 3,
+            signature: sc.sig,
+          })
+        ).toBe(true);
+      }
+
+      // Calling `pay` with Solana-only key must fail cleanly
+      expect(() =>
+        execFileSync(process.execPath, [tmpScript, "pay", "unlock_lore"], {
+          env: solBase58Env,
+          encoding: "utf8",
+          stdio: "pipe",
+        })
+      ).toThrow();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes API hostnames and expands monorepo package families & error scoring", () => {
+    expect(normalizeScoutPkg("https://api.stripe.com/v1/sessions")).toBe("stripe");
+    expect(normalizeScoutPkg("api.openai.com")).toBe("openai");
+    expect(normalizeScoutPkg("myproj.supabase.co")).toBe("@supabase/supabase-js");
+    expect(buildScoutPkgPatterns("ai").scopeLike).toBe("@ai-sdk/%");
+    expect(buildScoutPkgPatterns("@x402/core").stem).toBe("x402");
+    expect(scoreScoutErrorMatch("InsufficientFundsError", "Transaction threw InsufficientFundsError: insufficient balance")).toBeGreaterThanOrEqual(80);
+    expect(scoreScoutErrorMatch("InsufficientFundsError", "Runtime error: completely unrelated message")).toBe(0);
   });
 });
